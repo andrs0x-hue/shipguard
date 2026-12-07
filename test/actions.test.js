@@ -187,6 +187,11 @@ describe('riskiestIssues webUrl (round 4, item 1)', () => {
       assert.match(row.link, LINK_RE, row.key);
       assert.equal(row.link, `[${row.key}](https://demo.atlassian.net/browse/${row.key})`);
       assert.equal(row.webUrl, `https://demo.atlassian.net/browse/${row.key}`);
+      // Dec 8: pre-rendered line — link, score, verdict, summary in one
+      // string the agent copies exactly, so a score can never detach
+      // from its link.
+      assert.equal(row.line, `${row.link} — ${row.score}/100 ${row.verdict} — ${row.summary}`);
+      assert.equal(row.incomplete, false);
     }
   });
 
@@ -217,6 +222,7 @@ describe('blockingIssues headline (round 4, item 2a)', () => {
   it('an invisible blocker is "not visible to you", never "no linked blockers"', async () => {
     const r = await blockingIssues({ issueKey: 'MOBL-1' });
     assert.match(r.link, LINK_RE);
+    assert.equal(r.line, '[MOBL-1](https://demo.atlassian.net/browse/MOBL-1) — 70/100 CAUTION — Blocked work');
     assert.match(r.headline, /blocked by 1 open item \(1 not visible to you\)/);
     assert.doesNotMatch(r.headline, /no linked blockers/);
     assert.match(r.notes.join(' '), /blocker B-1 could not be read/);
@@ -229,7 +235,10 @@ describe('releaseVersion provisional (round 4, item 2c)', () => {
     assert.equal(r.provisional, true);
     assert.equal(r.verdict, 'CAUTION'); // all 100 scored items are GO
     assert.match(r.headline, /^Provisional \(scored 100 of at least 100\): Release v2\.4 is CAUTION/);
-    for (const row of r.worst5) assert.match(row.link, LINK_RE, row.key);
+    for (const row of r.worst5) {
+      assert.match(row.link, LINK_RE, row.key);
+      assert.equal(row.line, `${row.link} — ${row.score}/100 ${row.verdict} — ${row.summary}`);
+    }
   });
 });
 
@@ -253,6 +262,37 @@ describe('teamOverload failed reads (round 4, item 2b)', () => {  it('a failed r
     const r = await teamOverload({ context: { accountId: 'asker-1' } });
     assert.match(r.headline, /Ana \(12\), Bo \(12\) are overloaded/);
     assert.equal(r.members[0].openCount, 12);
+  });
+});
+
+describe('incomplete rows (Dec 8)', () => {
+  it('a failed assignee read flags the row incomplete but keeps the GO verdict', async () => {
+    twgAssignedWorkFails = true;
+    try {
+      const row = await scoreRaw(searchIssue('MOBL-56'), { notes: [] });
+      assert.equal(row.incomplete, true);
+      // The workload signal is unknown, so nothing deducts: the GO
+      // stands, disclosed as unverified — it is not capped down.
+      assert.equal(row.score, 100);
+      assert.equal(row.verdict, 'GO');
+    } finally {
+      twgAssignedWorkFails = false;
+    }
+  });
+
+  it('the release headline discloses incomplete open rows', async () => {
+    twgAssignedWorkFails = true;
+    try {
+      const r = await releaseVersion({ version: 'v2.4' });
+      assert.match(r.headline, /\(some signals could not be read\)/);
+      // The verdict here is provisional CAUTION because the scan was
+      // truncated — it is NOT capped because of the incomplete rows.
+      // The disclosure is the point, not a different verdict.
+      assert.equal(r.provisional, true);
+      assert.doesNotMatch(r.headline, /no open items/);
+    } finally {
+      twgAssignedWorkFails = false;
+    }
   });
 });
 

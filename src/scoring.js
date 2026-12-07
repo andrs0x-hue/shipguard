@@ -401,11 +401,20 @@ export function normalizeJiraIssue(jiraIssue) {
     reporter: f.reporter ? { accountId: f.reporter.accountId, displayName: f.reporter.displayName } : null,
     // Undefined = "unknown, don't penalize": the enricher fills these in.
     testPlan: undefined,
-    description: f.description?.content
-      ? adfText(f.description)
-      : typeof f.description === 'string'
-        ? f.description
-        : undefined,
+    // Description: an empty description is a successful read of nothing
+    // — the strongest evidence there is no test plan — so null (or an
+    // empty ADF doc) normalizes to "" and NO_TEST_PLAN fires. "Unknown"
+    // means "couldn't read it": only a key absent from the payload stays
+    // undefined. (Round 5 collapsed null into undefined, which made
+    // MOBL-70 read as raw 65 instead of its true raw 50 — the cap kept
+    // the verdict, but the raw score was wrong.)
+    description: "description" in f
+      ? (f.description?.content
+        ? adfText(f.description)
+        : typeof f.description === 'string'
+          ? f.description
+          : "")
+      : undefined,
     labels: Array.isArray(f.labels) ? f.labels : [],
     blockedBy: blockersOf(links),
     staleDependencies: undefined,

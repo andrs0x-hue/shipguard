@@ -142,13 +142,16 @@ describe('assigneeOpenCount', () => {
     const cache = new Map();
     assert.equal(await assigneeOpenCount('u-1', cache, notes), 12);
     // The cache holds the promise, not the value (round 4: cache the
-    // promise so concurrent callers share one in-flight read).
-    assert.equal(await cache.get('u-1'), 12);
+    // promise so concurrent callers share one in-flight read). The
+    // promise resolves to { count, failed } (Dec 8: the loader also
+    // reports whether the read failed).
+    assert.equal((await cache.get('u-1')).count, 12);
+    assert.equal((await cache.get('u-1')).failed, false);
     assert.deepEqual(notes, []);
   });
 
   it('memoizes: a second call for the same assignee reads nothing', async () => {
-    const cache = new Map([['u-1', 12]]);
+    const cache = new Map([['u-1', Promise.resolve({ count: 12, failed: false })]]);
     assert.equal(await assigneeOpenCount('u-1', cache, []), 12);
   });
 

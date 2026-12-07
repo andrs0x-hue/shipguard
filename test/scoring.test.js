@@ -221,6 +221,20 @@ describe('normalizeJiraIssue', () => {
     assert.deepEqual(n.subtasks, { total: 0, done: 0 });
   });
 
+  it('a null description normalizes to "" (a read of nothing), an absent key stays undefined (unknown)', () => {
+    // Dec 8: null / empty means "read it, there is nothing there" — the
+    // strongest evidence of no test plan — so NO_TEST_PLAN fires. Only a
+    // key absent from the payload is "couldn't read it" (unknown).
+    const nul = normalizeJiraIssue({ key: 'X-1', fields: { description: null } });
+    assert.equal(nul.description, '');
+    const absent = normalizeJiraIssue({ key: 'X-1', fields: {} });
+    assert.equal(absent.description, undefined);
+    const emptyAdf = normalizeJiraIssue({ key: 'X-1', fields: { description: { content: [] } } });
+    assert.equal(emptyAdf.description, '');
+    const emptyDoc = normalizeJiraIssue({ key: 'X-1', fields: { description: { content: [{ type: 'paragraph', content: [] }] } } });
+    assert.equal(emptyDoc.description, '');
+  });
+
   it('treats a blocker with no visible status as open', () => {
     assert.deepEqual(blockersOf([{ type: { name: 'blocks' }, inwardIssue: { key: 'SHIP-9' } }]), [
       { key: 'SHIP-9', open: true },
@@ -676,6 +690,35 @@ describe('caller field-list parity (MOBL-56)', () => {
     raw.fields.labels = [];
     raw.fields.fixVersions = [{ name: 'v2.4' }];
     const r = scoreIssue(normalizeJiraIssue(raw), NOW);
+    assert.equal(r.rawScore, 50);
+    assert.equal(r.score, 49);
+    assert.equal(r.verdict, 'NO-GO');
+    assert.deepEqual(r.reasons, [
+      'No owner — nobody is accountable for shipping this (-25)',
+      'No test plan — no evidence this was verified (-15)',
+      'High priority with no owner — risk is unowned (-10)',
+      'Capped at 49: unowned high-priority item (50 → 49)',
+    ]);
+  });
+
+  it('MOBL-70 with a null description returns to raw 50 (null = no test plan, not unknown)', () => {
+    // Dec 8: round 5 collapsed a null description into undefined, so it
+    // read as "test plan unknown" and raw was 65 (100 - 25 - 10) while
+    // the cap kept the score at 49. A null description is a successful
+    // read of nothing — NO_TEST_PLAN fires, raw is back to 50.
+    const raw = rawFull();
+    raw.key = 'MOBL-70';
+    raw.fields.summary = 'Release seed NO-GO unowned';
+    raw.fields.assignee = null;
+    raw.fields.status = { name: 'To Do', statusCategory: { key: 'new' } };
+    raw.fields.priority = { name: 'High' };
+    raw.fields.description = null;
+    raw.fields.labels = [];
+    raw.fields.fixVersions = [{ name: 'v2.4' }];
+    const n = normalizeJiraIssue(raw);
+    assert.equal(n.description, '');
+    const r = scoreIssue(n, NOW);
+    assert.equal(r.rawScore, 50);
     assert.equal(r.score, 49);
     assert.equal(r.verdict, 'NO-GO');
     assert.deepEqual(r.reasons, [

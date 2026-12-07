@@ -32,14 +32,20 @@ const log = (event, data) => console.log(JSON.stringify({ shipguard: event, ...d
 const STALE_DAYS = 14;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-// Open items assigned to one person, via the Teamwork Graph. `cache` maps
-// accountId -> open count and is shared across a whole action invocation,
-// so the graph is read once per distinct assignee, not once per issue.
-// A lower-bound count is only used when it already decides the band
-// (above 20 is severely overloaded whatever the true total is); anything
-// else that may be understated is returned as null ("unknown"), never as a
-// precise-looking number.
-export async function assigneeOpenCount(accountId, cache, notes) {
+// The user-facing note for a failed assignee read: short and honest, never
+// the raw error string (the raw error stays in the assignee-read-failed
+// log line, where a debugging round can read it). The failure itself is
+// never hidden — the note stays, and the row is flagged incomplete (see
+// enrichAndScore).
+const ASSIGNEE_READ_FAILED_NOTE = 'assignee workload could not be read (service temporarily unavailable)';
+
+// Internal loader behind assigneeOpenCount(): one memoized graph read per
+// assignee, resolving to { count, failed }. `failed` is true only when the
+// read itself failed after retries — a lower-bound count (paging stopped
+// early, band undecided) is unknown, not failed, and resolves count null
+// with failed false. The cache holds the promise, not the value, so
+// concurrent callers share one in-flight read (round 4).
+async function loadAssigneeOpenCount(accountId, cache, notes) {
   if (cache.has(accountId)) return cache.get(accountId);
   // Cache the PROMISE, not the value: scoreBatch runs 5 workers, and
   // caching after the read would fire one graph read per worker for the
@@ -56,17 +62,29 @@ export async function assigneeOpenCount(accountId, cache, notes) {
       // PRIVACY.md) is what a later debugging round reads to tell a
       // failed read from a genuinely unloaded assignee.
       log("assignee-read-failed", { error: r.error });
-      notes.push(`assignee workload could not be read: ${r.error}`);
-      return null;
+      notes.push(ASSIGNEE_READ_FAILED_NOTE);
+      return { count: null, failed: true };
     }
-    if (!r.lowerBound || r.count > 20) return r.count;
+    if (!r.lowerBound || r.count > 20) return { count: r.count, failed: false };
     // Paging stopped early with more pages left: the true count is at least
     // this, but the band is not decided — report unknown, not a guess.
     notes.push(`assignee workload for ${accountId} may be incomplete (at least ${r.count} open items); treating as unknown`);
-    return null;
+    return { count: null, failed: false };
   })();
   cache.set(accountId, p);
   return p;
+}
+
+// Open items assigned to one person, via the Teamwork Graph. `cache` maps
+// accountId -> the loader promise (see above) and is shared across a whole
+// action invocation, so the graph is read once per distinct assignee, not
+// once per issue. A lower-bound count is only used when it already decides
+// the band (above 20 is severely overloaded whatever the true total is);
+// anything else that may be understated is returned as null ("unknown"),
+// never as a precise-looking number.
+export async function assigneeOpenCount(accountId, cache, notes) {
+  const { count } = await loadAssigneeOpenCount(accountId, cache, notes);
+  return count;
 }
 
 // One batched JQL read of every open blocker key across `issues`, setting
@@ -179,8 +197,16 @@ export async function enrichAndScore(normalized, { cache = new Map(), notes = []
   }
 
   if (normalized.assignee?.accountId) {
-    const count = await assigneeOpenCount(normalized.assignee.accountId, cache, notes);
+    const { count, failed } = await loadAssigneeOpenCount(normalized.assignee.accountId, cache, notes);
     if (typeof count === "number") normalized.assigneeOpenCount = count;
+    // A failed assignee read leaves the workload unknown, so the score can
+    // only go UP (a genuinely overloaded assignee would deduct points) —
+    // the row is flagged incomplete, so callers can disclose that a GO is
+    // unverified instead of presenting it as a clean bill of health. The
+    // verdict is NOT capped: the point is disclosure, not a different
+    // verdict. Unowned items have no assignee read, so they are never
+    // flagged by this.
+    if (failed) normalized.assigneeReadFailed = true;
   }
 
   if (String(normalized.issueType || "").toLowerCase() === "epic" && normalized.key) {
@@ -224,6 +250,10 @@ export async function scoreRaw(raw, { cache = new Map(), notes = [], staleBatch 
     statusCategory: normalized.statusCategory,
     resolution: normalized.resolution,
     blockedBy: normalized.blockedBy,
+    // True when an owned item's assignee read failed after retries: the
+    // workload signal is unknown, so a GO on this row is unverified.
+    // Callers (releaseVersion headline) disclose it; the verdict stands.
+    incomplete: Boolean(normalized.assigneeReadFailed),
     ...result,
   };
 }

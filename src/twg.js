@@ -25,7 +25,12 @@ const OP_PREFIX = "shipguard_";
 
 export const PAGE_SIZE = 25;
 
-const TRANSIENT = /RATE_LIMIT|THROTTL|429|502|503|504/i;
+// Transient errors are retried (up to 3 times, with backoff). The list
+// must cover the API's own wording, not just HTTP codes: the live error
+// "DataFetchingException: Permission checks are temporarily unavailable.
+// Please retry after a short delay." matches none of the codes, so it
+// never retried before this regex grew the two phrases.
+const TRANSIENT = /RATE_LIMIT|THROTTL|429|502|503|504|temporarily unavailable|retry after/i;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

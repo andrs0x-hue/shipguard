@@ -18,7 +18,12 @@
 // the asker can see — and weakest-link verdicts are "weakest visible link".
 // Every work-item row carries a `link` field with the ready-made markdown
 // link "[KEY](webUrl)" (plain key when no webUrl), so the agent never has
-// to assemble a link itself.
+// to assemble a link itself — and a pre-rendered `line` field with the
+// whole row as one string ("[KEY](url) — 100/100 GO — summary"), which the
+// agent copies exactly. Scores can no longer detach from their links:
+// the row text is built here, not re-typed by the model from separate
+// fields. `incomplete` is true when the row's assignee read failed after
+// retries (see enrich.js) — a GO on such a row is unverified.
 //
 // Scoring goes through one path only: scoreRaw() in enrich.js
 // (normalize + resolveWebUrl + enrichStaleDeps + enrichAndScore). The
@@ -107,7 +112,9 @@ async function personName(accountId) {
 // { count, open, lowerBound, error }.
 async function assignedTo(accountId, notes, maxPages = 4) {
   const r = await assignedWorkOpen(accountId, { maxPages, stopAbove: 20 });
-  if (r.error) notes.push(`assigned work could not be read: ${r.error}`);
+  // User-facing note, never the raw error string (same rule as the
+  // assignee-workload note in enrich.js).
+  if (r.error) notes.push('assigned work could not be read (service temporarily unavailable)');
   else if (r.lowerBound) notes.push(`open-item count is a lower bound (at least ${r.count}); there may be more`);
   return { count: r.count, open: r.sample, lowerBound: r.lowerBound, error: r.error };
 }
@@ -184,10 +191,14 @@ const toRow = (r) => ({
   summary: r.summary,
   webUrl: r.webUrl,
   link: mdLink(r.key, r.webUrl),
+  // One pre-rendered line: link, score, verdict, summary — the agent
+  // copies this exactly instead of reassembling the row from fields.
+  line: `${mdLink(r.key, r.webUrl)} — ${r.score}/100 ${r.verdict} — ${r.summary || r.key}`,
   score: r.score,
   rawScore: r.rawScore,
   verdict: r.verdict,
   confidence: r.confidence,
+  incomplete: Boolean(r.incomplete),
   topReasons: r.reasons.slice(0, 3),
 });
 
@@ -346,10 +357,12 @@ export async function blockingIssues(payload) {
     status: selfRow.status,
     webUrl: selfRow.webUrl,
     link: mdLink(key, selfRow.webUrl),
+    line: `${mdLink(key, selfRow.webUrl)} — ${selfRow.score}/100 ${selfRow.verdict} — ${selfRow.summary || key}`,
     score: selfRow.score,
     rawScore: selfRow.rawScore,
     verdict: selfRow.verdict,
     confidence: selfRow.confidence,
+    incomplete: Boolean(selfRow.incomplete),
     topReasons: selfRow.reasons.slice(0, 3),
     blockers,
     notes,
@@ -410,9 +423,17 @@ export async function releaseVersion(payload) {
   const worst5 = open.slice(0, 5).map(toRow);
 
   const shippedClause = `${done} Done item${done === 1 ? "" : "s"} shipped${closedNotShipped ? `; ${closedNotShipped} closed without shipping` : ""}`;
+  // An incomplete row is an owned item whose assignee read failed after
+  // retries: its workload signal is unknown, so a GO on it is unverified
+  // (a genuinely overloaded assignee would have deducted points). The
+  // verdict stands — no cap — the headline discloses the gap instead, so
+  // the agent says the GO is unverified rather than presenting it as a
+  // clean bill of health.
+  const incompleteOpen = open.filter((r) => r.incomplete).length;
+  const incompleteClause = incompleteOpen > 0 ? " (some signals could not be read)" : "";
   const headline = worstOpen
-    ? `${provisionalPrefix}Release ${version} is ${verdict} — weakest visible link: ${worstOpen.key} ${worstOpen.score}/100. ${openGoCount} of ${open.length} open items are GO; ${shippedClause}. Counts cover only work items you can see.`
-    : `${provisionalPrefix}Release ${version} is ${verdict} — no open items. ${shippedClause}. Counts cover only work items you can see.`;
+    ? `${provisionalPrefix}Release ${version} is ${verdict} — weakest visible link: ${worstOpen.key} ${worstOpen.score}/100. ${openGoCount} of ${open.length} open items are GO; ${shippedClause}${incompleteClause}. Counts cover only work items you can see.`
+    : `${provisionalPrefix}Release ${version} is ${verdict} — no open items. ${shippedClause}${incompleteClause}. Counts cover only work items you can see.`;
 
   log("release-version", { ms: Date.now() - t0, version, total: issues.length, verdict, provisional, withUrl: scored.filter((r) => r.webUrl).length, notes: notes.length });
   return {
