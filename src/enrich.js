@@ -24,7 +24,10 @@
 
 import api, { route } from "@forge/api";
 import { twgAll, Q, userAri, assignedWorkOpen } from "./twg.js";
-import { scoreIssue, TEST_PLAN_RE, isDoneStatus } from "./scoring.js";
+import { scoreIssue, normalizeJiraIssue, hasTestPlan, isDoneStatus } from "./scoring.js";
+import { resolveWebUrl } from "./site.js";
+
+const log = (event, data) => console.log(JSON.stringify({ shipguard: event, ...data }));
 
 const STALE_DAYS = 14;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -46,6 +49,13 @@ export async function assigneeOpenCount(accountId, cache, notes) {
   const p = (async () => {
     const r = await assignedWorkOpen(accountId, { maxPages: 4, stopAbove: 20 });
     if (r.error) {
+      // Loud, not just a note: a failed assignee read leaves the workload
+      // unknown, so the scan scores the item HIGHER than a quiet single
+      // call would — a TWG rate-limit during a scan is exactly how two
+      // runs of the same issue disagree. The log line (no accountId, per
+      // PRIVACY.md) is what a later debugging round reads to tell a
+      // failed read from a genuinely unloaded assignee.
+      log("assignee-read-failed", { error: r.error });
       notes.push(`assignee workload could not be read: ${r.error}`);
       return null;
     }
@@ -156,7 +166,17 @@ async function epicChildCounts(key, notes) {
 // ran for this issue's batch — if it did not, stale dependencies stay
 // unknown rather than guessed. Never throws.
 export async function enrichAndScore(normalized, { cache = new Map(), notes = [], now = new Date() } = {}) {
-  normalized.testPlan = TEST_PLAN_RE.test(`${normalized.description || ""}`);
+  // Only judge the test plan when there is text to judge from. The old
+  // code ran TEST_PLAN_RE.test('') on a missing description and wrote
+  // testPlan = false, collapsing "unknown" into "no test plan" — which
+  // made scoring.js's deliberate description === undefined → unknown
+  // branch unreachable and the label check in hasTestPlan() dead. With
+  // no description and no labels, testPlan stays undefined (unknown,
+  // never a penalty); with text, hasTestPlan() judges it (description
+  // regex or labels).
+  if (normalized.description !== undefined || normalized.labels?.length) {
+    normalized.testPlan = hasTestPlan(normalized);
+  }
 
   if (normalized.assignee?.accountId) {
     const count = await assigneeOpenCount(normalized.assignee.accountId, cache, notes);
@@ -171,4 +191,39 @@ export async function enrichAndScore(normalized, { cache = new Map(), notes = []
   }
 
   return scoreIssue(normalized, now);
+}
+
+// Score one issue end to end from its raw Jira JSON — the ONE sequence
+// every caller uses, so the panel, the badge and the Rovo actions can
+// never diverge again (round 5: the normalize → resolveWebUrl →
+// enrichStaleDeps → enrichAndScore sequence was hand-copied in four
+// places). Steps: normalize, resolve webUrl from the site base URL,
+// enrich stale dependencies, then enrich + score.
+//
+// `raw` is either a raw Jira issue (it has .fields) or an already-
+// normalized issue (scoreBatch's path: the batch stale read already ran
+// over the normalized objects, and webUrl is resolved inside the pool
+// workers). `staleBatch: true` means the caller already ran
+// enrichStaleDeps() for this issue — scoreRaw must NOT run it again for
+// a batch of one, or the one batched JQL read becomes one per issue.
+// `rawSelf` is the payload `self` link for the site probe log, used only
+// when `raw` is already normalized (raw issues carry their own self).
+// Returns the scored row callers display: identity fields plus the full
+// scoreIssue() result (score, rawScore, verdict, reasons, details,
+// confidence) and blockedBy for the blocking-issues action.
+export async function scoreRaw(raw, { cache = new Map(), notes = [], staleBatch = false, rawSelf = undefined } = {}) {
+  const normalized = raw?.fields ? normalizeJiraIssue(raw) : raw;
+  await resolveWebUrl(normalized, raw?.fields ? raw.self : rawSelf);
+  if (!staleBatch) await enrichStaleDeps([normalized], notes);
+  const result = await enrichAndScore(normalized, { cache, notes });
+  return {
+    key: normalized.key,
+    summary: normalized.summary,
+    webUrl: normalized.webUrl,
+    status: normalized.status,
+    statusCategory: normalized.statusCategory,
+    resolution: normalized.resolution,
+    blockedBy: normalized.blockedBy,
+    ...result,
+  };
 }

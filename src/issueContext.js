@@ -23,9 +23,10 @@
 // actions"), it never shows a wrong score.
 
 import api, { route } from "@forge/api";
-import { normalizeJiraIssue } from "./scoring.js";
-import { enrichAndScore, enrichStaleDeps } from "./enrich.js";
-import { resolveWebUrl } from "./site.js";
+import { scoreRaw } from "./enrich.js";
+import { BUILD_ID } from "./build.js";
+
+const log = (event, data) => console.log(JSON.stringify({ shipguard: event, ...data }));
 
 const FIELDS = "summary,assignee,reporter,status,issuetype,priority,labels,description,created,updated,duedate,fixVersions,subtasks,issuelinks,resolution";
 
@@ -42,14 +43,20 @@ export async function issueContextStatus(event) {
     const res = await api.asUser().requestJira(route`/rest/api/3/issue/${key}?fields=${FIELDS}`);
     if (!res.ok) return defaultStatus();
     const raw = await res.json();
-    const normalized = normalizeJiraIssue(raw);
-    await resolveWebUrl(normalized, raw.self);
-    await enrichStaleDeps([normalized], []);
-    const result = await enrichAndScore(normalized, { notes: [] });
+    // Same scoreRaw() as the panel and the actions, with a real notes
+    // array this time (round 4 passed [] and swallowed errors): when a
+    // read failed, some signals are unknown and the badge says so with
+    // a "?" instead of showing a clean-looking score built on missing
+    // data. Unknown signals with NO failed read (e.g. no description to
+    // check) are honest missing data, not a failure — no "?".
+    const notes = [];
+    const row = await scoreRaw(raw, { notes });
+    const uncertain = row.applicable - row.evaluated > 0 && notes.length > 0;
+    log("issue-context", { build: BUILD_ID, key, score: row.score, verdict: row.verdict, uncertain, notes: notes.length });
     return {
       status: {
         type: "lozenge",
-        value: { label: `${result.score} ${result.verdict}`, type: LOZENGE_TYPE[result.verdict] || "default" },
+        value: { label: `${row.score} ${row.verdict}${uncertain ? "?" : ""}`, type: LOZENGE_TYPE[row.verdict] || "default" },
       },
     };
   } catch (e) {

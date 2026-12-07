@@ -214,3 +214,39 @@ describe('enrichAndScore (no network paths)', () => {
     assert.equal(scoreIssue(issue, NOW).score, 90);
   });
 });
+
+describe('enrichAndScore (testPlan unknown, round 5)', () => {
+  it('a missing description leaves testPlan unknown, never "no test plan"', async () => {
+    const notes = [];
+    const issue = {
+      key: 'A-5', status: 'In Progress', statusCategory: 'indeterminate', issueType: 'Story',
+      priority: 'Medium', assignee: null, testPlan: undefined,
+      description: undefined, labels: [], blockedBy: [], updated: daysAgo(1),
+      subtasks: { total: 0, done: 0 },
+    };
+    const r = await enrichAndScore(issue, { notes, now: NOW });
+    assert.equal(issue.testPlan, undefined);
+    // NO_TEST_PLAN is unknown (not fired): only NO_OWNER fires (-25),
+    // so 75 CAUTION — the old code wrote testPlan = false here and
+    // scored 60.
+    assert.equal(r.score, 75);
+    assert.equal(r.verdict, 'CAUTION');
+    assert.ok(r.details.some((d) => d.code === 'NO_TEST_PLAN' && d.state === 'unknown'));
+    assert.doesNotMatch(r.reasons.join(' '), /No test plan/);
+  });
+
+  it('a test-plan label proves the plan even without a description', async () => {
+    const notes = [];
+    const issue = {
+      key: 'A-6', status: 'In Progress', statusCategory: 'indeterminate', issueType: 'Story',
+      priority: 'Medium', assignee: { accountId: 'a', displayName: 'A' }, testPlan: undefined,
+      description: undefined, labels: ['test-plan'], blockedBy: [], updated: daysAgo(1),
+      subtasks: { total: 0, done: 0 },
+    };
+    const r = await enrichAndScore(issue, { notes, now: NOW });
+    assert.equal(issue.testPlan, true);
+    // Mocked assignee load is 12 open items, so ASSIGNEE_OVERLOAD fires -10.
+    assert.equal(r.score, 90);
+    assert.ok(r.details.some((d) => d.code === 'NO_TEST_PLAN' && d.state === 'clear'));
+  });
+});

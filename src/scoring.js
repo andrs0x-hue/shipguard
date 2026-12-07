@@ -83,7 +83,7 @@ function daysSince(isoDate, now) {
 
 export const TEST_PLAN_RE = /\b(test[\s-]?plan|how to test|testing notes|qa notes)\b/i;
 
-function hasTestPlan(issue) {
+export function hasTestPlan(issue) {
   if (issue.testPlan) return true;
   const text = `${issue.description || ''}\n${(issue.labels || []).join(' ')}`.toLowerCase();
   return TEST_PLAN_RE.test(text);
@@ -363,7 +363,14 @@ function adfText(node) {
 
   const kids = Array.isArray(node.content) ? node.content.map(adfText).filter(Boolean) : [];
 
-  return kids.join(['paragraph', 'heading', 'listItem', 'tableCell', 'tableRow'].includes(node.type) ? ' ' : '\n');
+  // Inline containers (paragraph, heading) hold contiguous text: sibling
+  // text nodes are one run split by formatting ("Test " + "plan: ..."),
+  // so they join with nothing. Joining them with a space corrupts split
+  // words — "Test  plan" (double space) no longer matches the test-plan
+  // regex, so a formatted "Test plan:" reads as no test plan at all.
+  // Block containers (doc, lists, list items, table cells) join with a
+  // newline, which the regex still treats as a single whitespace.
+  return kids.join(['paragraph', 'heading'].includes(node.type) ? '' : '\n');
 }
 
 export function normalizeJiraIssue(jiraIssue) {

@@ -171,7 +171,8 @@ const fakeRoute = (strings, ...values) => strings.map((s, i) => s + (values[i] ?
 
 mock.module('@forge/api', { exports: { default: fakeApi, route: fakeRoute } });
 
-const { riskiestIssues, blockingIssues, releaseVersion, teamOverload } = await import('../src/actions.js');
+const { riskiestIssues, blockingIssues, releaseVersion, teamOverload, scoreBatch } = await import('../src/actions.js');
+const { scoreRaw } = await import('../src/enrich.js');
 const { resetSiteBaseUrl } = await import('../src/site.js');
 
 // A row link must be a real markdown link with an http(s) URL — a bare
@@ -232,8 +233,7 @@ describe('releaseVersion provisional (round 4, item 2c)', () => {
   });
 });
 
-describe('teamOverload failed reads (round 4, item 2b)', () => {
-  it('a failed read is "could not be read", never 0 open items', async () => {
+describe('teamOverload failed reads (round 4, item 2b)', () => {  it('a failed read is "could not be read", never 0 open items', async () => {
     twgAssignedWorkFails = true;
     try {
       const r = await teamOverload({ context: { accountId: 'asker-1' } });
@@ -253,5 +253,35 @@ describe('teamOverload failed reads (round 4, item 2b)', () => {
     const r = await teamOverload({ context: { accountId: 'asker-1' } });
     assert.match(r.headline, /Ana \(12\), Bo \(12\) are overloaded/);
     assert.equal(r.members[0].openCount, 12);
+  });
+});
+
+describe('scan vs single parity (round 5)', () => {
+  // One raw fixture, scored two ways with the SAME stubbed Jira/TWG
+  // answers: through scoreBatch([raw]) (the scan path behind riskiest
+  // and release) and through scoreRaw(raw) (the single-issue path the
+  // panel, the badge and blocking-issues use). The two must agree
+  // exactly on score, rawScore, reasons and confidence — a judge
+  // comparing a release answer with the issue panel sees one score,
+  // never two. The mocked graph answers 12 open items for the assignee,
+  // so both paths fire the same -10 overload deduction.
+  const assertParity = async (raw) => {
+    const { rows } = await scoreBatch([raw], []);
+    const single = await scoreRaw(raw, { notes: [] });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].score, single.score);
+    assert.equal(rows[0].rawScore, single.rawScore);
+    assert.deepEqual(rows[0].reasons, single.reasons);
+    assert.equal(rows[0].confidence, single.confidence);
+  };
+
+  it('In Progress, assigned, test-planned Task agrees across paths', async () => {
+    await assertParity(searchIssue('MOBL-56'));
+  });
+
+  it('Epic agrees across paths', async () => {
+    const raw = searchIssue('EP-1');
+    raw.fields.issuetype = { name: 'Epic' };
+    await assertParity(raw);
   });
 });

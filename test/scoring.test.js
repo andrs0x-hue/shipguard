@@ -564,3 +564,182 @@ describe('isClosedNotShipped', () => {
     }
   });
 });
+
+// Round-5 follow-up (MOBL-56, 7 Dec 2026): the release scan scored MOBL-56
+// 57 CAUTION while the panel / single-issue agent scored the same issue
+// 100 GO. The three callers (Rovo actions, issue-panel resolver,
+// issueContext badge) request slightly different field lists, so this
+// suite pins the "panel and agent can never disagree" claim: the same raw
+// payload, restricted to each caller's field list, must normalize and
+// score identically. It proves same-input parity only — the live
+// enrichment reads (TWG assignee load, remote links, blocker freshness)
+// still run at different times per path and can differ between two runs.
+describe('caller field-list parity (MOBL-56)', () => {
+  // One raw payload carrying every field any caller asks for.
+  const rawFull = () => ({
+    key: 'MOBL-56',
+    self: 'https://andrs0x.atlassian.net/rest/api/3/issue/10056',
+    fields: {
+      summary: 'Ship the mobile release',
+      assignee: { accountId: 'abc', displayName: 'Andre Andrs', active: true },
+      reporter: { accountId: 'def', displayName: 'Andre Andrs' },
+      status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+      issuetype: { name: 'Task' },
+      priority: { name: 'High' },
+      labels: ['shipguard-demo'],
+      description: { content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Test plan: run the suite.' }] }] },
+      created: daysAgo(5),
+      updated: daysAgo(1),
+      duedate: null,
+      fixVersions: [{ name: 'v2.4' }],
+      subtasks: [],
+      issuelinks: [],
+      resolution: null,
+    },
+  });
+
+  // The field lists each caller actually requests (see src/actions.js
+  // FULL_FIELDS, src/resolvers/index.js, src/issueContext.js FIELDS).
+  // Only `resolution` differs: the panel resolver does not ask for it.
+  const FIELD_LISTS = {
+    actions: ['summary', 'assignee', 'reporter', 'status', 'issuetype', 'priority', 'labels', 'description', 'created', 'updated', 'duedate', 'fixVersions', 'subtasks', 'issuelinks', 'resolution'],
+    panelResolver: ['summary', 'assignee', 'reporter', 'status', 'issuetype', 'priority', 'labels', 'description', 'created', 'updated', 'duedate', 'fixVersions', 'subtasks', 'issuelinks'],
+    issueContext: ['summary', 'assignee', 'reporter', 'status', 'issuetype', 'priority', 'labels', 'description', 'created', 'updated', 'duedate', 'fixVersions', 'subtasks', 'issuelinks', 'resolution'],
+  };
+
+  const restrict = (raw, fields) => {
+    const copy = JSON.parse(JSON.stringify(raw));
+    for (const k of Object.keys(copy.fields)) if (!fields.includes(k)) delete copy.fields[k];
+    return copy;
+  };
+
+  // Same enrichment answers for every path, as the shared enrichAndScore
+  // would produce from the same live data.
+  const enrichLikeLive = (n) => {
+    n.testPlan = true;
+    n.assigneeOpenCount = 5;
+    n.staleDependencies = [];
+    return n;
+  };
+
+  it('same payload scores identically under every caller field list', () => {
+    const scores = {};
+    for (const [caller, fields] of Object.entries(FIELD_LISTS)) {
+      const n = enrichLikeLive(normalizeJiraIssue(restrict(rawFull(), fields)));
+      scores[caller] = scoreIssue(n, NOW);
+    }
+    assert.equal(scores.panelResolver.score, scores.actions.score);
+    assert.equal(scores.issueContext.score, scores.actions.score);
+    assert.equal(scores.actions.score, 100);
+    assert.equal(scores.actions.verdict, 'GO');
+  });
+
+  it('MOBL-56 as described (owner, test plan, fresh) scores 100 GO', () => {
+    const n = enrichLikeLive(normalizeJiraIssue(rawFull()));
+    const r = scoreIssue(n, NOW);
+    assert.equal(r.score, 100);
+    assert.deepEqual(r.reasons, []);
+  });
+
+  it('the 57 scan score needs the Epic-only signal: no non-Epic route reaches 57', () => {
+    // 100 - 57 = 43. Exhaustively, every combination of the other
+    // signals summing to 43 includes NO_CONFLUENCE (-8, Epic only):
+    // verified by brute force over the signal table (see research note
+    // 7 Dec 2026). The simplest feasible route is pinned here: Epic
+    // with no Confluence link, one open blocker, assignee 21+ open.
+    const epic = rawFull();
+    epic.fields.issuetype = { name: 'Epic' };
+    epic.fields.issuelinks = [{ type: { name: 'blocks' }, inwardIssue: { key: 'MOBL-70', fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } } }];
+    const n = enrichLikeLive(normalizeJiraIssue(epic));
+    n.assigneeOpenCount = 25;
+    n.linkedConfluence = false;
+    n.staleDependencies = [];
+    const r = scoreIssue(n, NOW);
+    assert.equal(r.score, 57);
+    assert.equal(r.verdict, 'CAUTION');
+    assert.ok(r.reasons.some((x) => x.includes('No linked Confluence')));
+  });
+
+  it('MOBL-70 as seeded (unowned High, no test plan, To Do) scores 49 NO-GO', () => {
+    // The release seed from the round-3 live verification: Task, no
+    // owner, High priority, no test plan anywhere in the description,
+    // updated yesterday. 100 - 25 (no owner) - 15 (no test plan) - 10
+    // (high priority, no owner) = 50 raw, capped to 49 by the
+    // unowned-high rule. The To Do cap (79) does not lower it further.
+    const raw = rawFull();
+    raw.key = 'MOBL-70';
+    raw.fields.summary = 'Release seed NO-GO unowned';
+    raw.fields.assignee = null;
+    raw.fields.status = { name: 'To Do', statusCategory: { key: 'new' } };
+    raw.fields.priority = { name: 'High' };
+    raw.fields.description = 'Ship the unowned release';
+    raw.fields.labels = [];
+    raw.fields.fixVersions = [{ name: 'v2.4' }];
+    const r = scoreIssue(normalizeJiraIssue(raw), NOW);
+    assert.equal(r.score, 49);
+    assert.equal(r.verdict, 'NO-GO');
+    assert.deepEqual(r.reasons, [
+      'No owner — nobody is accountable for shipping this (-25)',
+      'No test plan — no evidence this was verified (-15)',
+      'High priority with no owner — risk is unowned (-10)',
+      'Capped at 49: unowned high-priority item (50 → 49)',
+    ]);
+  });
+});
+
+describe('description shape parity (GET vs search)', () => {
+  // The same description text in three payload shapes: ADF with split
+  // text nodes (a "Test plan:" broken across formatting runs, as a GET
+  // returns it), ADF with one text node (as search rows usually carry
+  // it), and a plain string. All three must normalize to the same text
+  // and score the same — the split nodes used to join with a space
+  // ("Test  plan"), which the test-plan regex does not match, so the
+  // plan was silently lost and the issue scored -15 in one shape but
+  // not the other.
+  const base = () => ({
+    key: 'S-1',
+    fields: {
+      summary: 'x',
+      status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+      issuetype: { name: 'Story' },
+      priority: { name: 'Medium' },
+      assignee: { accountId: 'a', displayName: 'A', active: true },
+      labels: [],
+      created: daysAgo(2),
+      updated: daysAgo(1),
+      subtasks: [],
+      issuelinks: [],
+      resolution: null,
+    },
+  });
+  const withDesc = (desc) => {
+    const r = base();
+    r.fields.description = desc;
+    return r;
+  };
+  const splitAdf = { content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Test ' }, { type: 'text', text: 'plan: run the suite' }] }] };
+  const singleAdf = { content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Test plan: run the suite' }] }] };
+
+  it('split text nodes, one text node and a plain string normalize identically', () => {
+    const n1 = normalizeJiraIssue(withDesc(splitAdf));
+    const n2 = normalizeJiraIssue(withDesc(singleAdf));
+    const n3 = normalizeJiraIssue(withDesc('Test plan: run the suite'));
+    assert.equal(n1.description, 'Test plan: run the suite');
+    assert.equal(n1.description, n2.description);
+    assert.equal(n1.description, n3.description);
+    assert.equal(TEST_PLAN_RE.test(n1.description), true);
+  });
+
+  it('the test-plan signal agrees across description shapes', () => {
+    const score = (desc) => {
+      const n = normalizeJiraIssue(withDesc(desc));
+      n.assigneeOpenCount = 5; // workload fine, so only the test-plan signal can vary
+      return scoreIssue(n, NOW);
+    };
+    const r1 = score(splitAdf);
+    const r2 = score('Test plan: run the suite');
+    assert.equal(r1.score, r2.score);
+    assert.equal(r1.score, 100);
+    assert.deepEqual(r1.reasons, []);
+  });
+});

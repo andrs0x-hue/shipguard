@@ -20,22 +20,33 @@
 // link "[KEY](webUrl)" (plain key when no webUrl), so the agent never has
 // to assemble a link itself.
 //
-// Scoring goes through one path only: normalizeJiraIssue() + enrichStaleDeps()
-// (one batched JQL for the whole batch) + enrichAndScore() per issue. The
-// /search/jql calls request full fields, so issues are never re-fetched one
-// by one (no N+1), and assignee load is memoized once per distinct assignee
-// in a shared cache Map. scoreBatch enriches with a pool of 5 workers
-// against a 45-second deadline (actions get 55 seconds of runtime); when
-// the deadline hits it returns the partial results with a note, never
-// nothing.
+// Scoring goes through one path only: scoreRaw() in enrich.js
+// (normalize + resolveWebUrl + enrichStaleDeps + enrichAndScore). The
+// /search/jql calls request full fields, so issues are never re-fetched
+// one by one (no N+1), and assignee load is memoized once per distinct
+// assignee in a shared cache Map. scoreBatch enriches with a pool of 5
+// workers against a 45-second deadline (actions get 55 seconds of
+// runtime); when the deadline hits it returns the partial results with
+// a note, never nothing. Every action response carries `build`
+// (BUILD_ID, bumped on every deploy) and the two scan actions log a
+// `score-rows` line after scoring, so a live rerun proves which build
+// answered and what it scored.
 
 import api, { route } from "@forge/api";
 import { twgAll, Q, userAri, assignedWorkOpen } from "./twg.js";
 import { normalizeJiraIssue, isDoneStatus, isClosedNotShipped } from "./scoring.js";
-import { enrichAndScore, enrichStaleDeps } from "./enrich.js";
-import { resolveWebUrl } from "./site.js";
+import { enrichStaleDeps, scoreRaw } from "./enrich.js";
+import { BUILD_ID } from "./build.js";
 
 const log = (event, data) => console.log(JSON.stringify({ shipguard: event, ...data }));
+
+// Decisive diagnostic (round 5): after every scan, log each scored row
+// with its build id, so a live rerun proves which build answered and
+// what it scored. A later debugging round reads this line from forge
+// logs to classify environment vs LLM vs code: if the row for MOBL-56
+// says s:100 in the answering build, the 57 came from somewhere else
+// (stale build or LLM transcription), not from the current code.
+const logScoreRows = (rows) => log("score-rows", { build: BUILD_ID, rows: rows.map((r) => ({ k: r.key, s: r.score, raw: r.rawScore, c: r.confidence, why: r.reasons.slice(0, 4) })) });
 
 // Actions get 55 seconds of runtime (see the Forge invocation limits); the
 // scoring pool stops starting new work at 45 seconds so there is margin to
@@ -129,19 +140,18 @@ async function searchFull(jql, limit, notes) {
   return { issues, truncated: Boolean(nextPageToken), error: null };
 }
 
-// Score a batch of raw Jira issues: normalize, resolve every webUrl from
-// the site base URL (serverInfo — never from the payload `self`, which
-// /search/jql rows do not reliably carry), one batched stale-dependency
-// read for the whole batch, then enrich + score each (assignee load memoized
-// in the shared cache) with a pool of SCORE_POOL workers. Stops starting new
-// work at `deadline` and returns what it has, with a note — partial results
-// beat a timeout. Returns { rows, partial } with rows sorted riskiest first
-// (score, then rawScore as tie-break).
-async function scoreBatch(rawIssues, notes, { deadline = 0 } = {}) {
+// Score a batch of raw Jira issues: one batched stale-dependency read
+// for the whole batch, then a pool of SCORE_POOL workers around scoreRaw()
+// — the one per-issue sequence (normalize, webUrl, enrich, score), so the
+// scan path and the single-issue path can never diverge again. The
+// /search/jql calls request full fields, so issues are never re-fetched
+// one by one (no N+1), and assignee load is memoized once per distinct
+// assignee in a shared cache Map. Stops starting new work at `deadline`
+// and returns what it has, with a note — partial results beat a timeout.
+// Returns { rows, partial } with rows sorted riskiest first (score, then
+// rawScore as tie-break).
+export async function scoreBatch(rawIssues, notes, { deadline = 0 } = {}) {
   const normalized = rawIssues.map((r) => normalizeJiraIssue(r));
-  for (let i = 0; i < normalized.length; i++) {
-    await resolveWebUrl(normalized[i], rawIssues[i]?.self);
-  }
   await enrichStaleDeps(normalized, notes);
   const cache = new Map();
   const scored = new Array(normalized.length);
@@ -155,9 +165,7 @@ async function scoreBatch(rawIssues, notes, { deadline = 0 } = {}) {
         partial = true;
         return;
       }
-      const n = normalized[i];
-      const result = await enrichAndScore(n, { cache, notes });
-      scored[i] = { key: n.key, summary: n.summary, webUrl: n.webUrl, status: n.status, statusCategory: n.statusCategory, resolution: n.resolution, ...result };
+      scored[i] = await scoreRaw(normalized[i], { cache, notes, staleBatch: true, rawSelf: rawIssues[i]?.self });
     }
   });
   await Promise.all(workers);
@@ -245,6 +253,7 @@ export async function riskiestIssues(payload) {
   }
 
   const { rows: scored, partial } = await scoreBatch([...byKey.values()], notes, { deadline });
+  logScoreRows(scored);
   const riskiest = scored.slice(0, maxResults).map(toRow);
   const nogoCount = scored.filter((r) => r.verdict === "NO-GO").length;
 
@@ -266,7 +275,7 @@ export async function riskiestIssues(payload) {
     : `Riskiest in ${scope}: ${scored[0].key} ${scored[0].score}/100 ${scored[0].verdict} is the weakest visible link; ${nogoCount} of ${scored.length} scored items are NO-GO.${truncationClause} Scores cover only work items you can see.`;
 
   log("riskiest-issues", { ms: Date.now() - t0, searched: byKey.size, scored: scored.length, withUrl: scored.filter((r) => r.webUrl).length, unownedIncluded, truncated, partial, notes: notes.length });
-  return { headline, riskiest, searchedCount: byKey.size, unownedIncluded, truncated, partial, notes };
+  return { build: BUILD_ID, headline, riskiest, searchedCount: byKey.size, unownedIncluded, truncated, partial, notes };
 }
 
 // Action 2: what's blocking one issue?
@@ -292,13 +301,13 @@ export async function blockingIssues(payload) {
   if (!res.ok) return { error: `Could not read ${key} (${res.status}).` };
   const raw = await res.json();
 
-  const self = normalizeJiraIssue(raw);
-  await resolveWebUrl(self, raw.self);
-  if (!self.webUrl) notes.push(`${key} has no webUrl; its link may not render`);
-  await enrichStaleDeps([self], notes);
-  const selfResult = await enrichAndScore(self, { notes });
+  // The issue itself scores through scoreRaw() — the same sequence the
+  // scan path uses — so the single-issue answer and the scan answer can
+  // never disagree on the same live data.
+  const selfRow = await scoreRaw(raw, { notes });
+  if (!selfRow.webUrl) notes.push(`${key} has no webUrl; its link may not render`);
 
-  const openKeys = (Array.isArray(self.blockedBy) ? self.blockedBy : [])
+  const openKeys = (Array.isArray(selfRow.blockedBy) ? selfRow.blockedBy : [])
     .filter((b) => b?.key && b?.open !== false && b.key.toUpperCase() !== key)
     .map((b) => b.key);
   let blockers = [];
@@ -325,22 +334,23 @@ export async function blockingIssues(payload) {
     ? "with no linked blockers"
     : `blocked by ${openKeys.length} open item${openKeys.length > 1 ? "s" : ""}${hiddenCount > 0 ? ` (${hiddenCount} not visible to you)` : ""} linked via a 'blocks' link`;
   const headline = worst
-    ? `${key} is ${selfResult.score}/100 ${selfResult.verdict}, ${blockedClause}. Weakest visible link: ${worst.key} ${worst.score}/100. Scores cover only work items you can see.`
-    : `${key} is ${selfResult.score}/100 ${selfResult.verdict} ${blockedClause}. Scores cover only work items you can see.`;
+    ? `${key} is ${selfRow.score}/100 ${selfRow.verdict}, ${blockedClause}. Weakest visible link: ${worst.key} ${worst.score}/100. Scores cover only work items you can see.`
+    : `${key} is ${selfRow.score}/100 ${selfRow.verdict} ${blockedClause}. Scores cover only work items you can see.`;
 
-  log("blocking-issues", { ms: Date.now() - t0, key, blockers: blockers.length, hidden: hiddenCount, withUrl: blockers.filter((b) => b.webUrl).length + (self.webUrl ? 1 : 0), notes: notes.length });
+  log("blocking-issues", { ms: Date.now() - t0, key, blockers: blockers.length, hidden: hiddenCount, withUrl: blockers.filter((b) => b.webUrl).length + (selfRow.webUrl ? 1 : 0), notes: notes.length });
   return {
+    build: BUILD_ID,
     headline,
     key,
-    summary: self.summary,
-    status: self.status,
-    webUrl: self.webUrl,
-    link: mdLink(key, self.webUrl),
-    score: selfResult.score,
-    rawScore: selfResult.rawScore,
-    verdict: selfResult.verdict,
-    confidence: selfResult.confidence,
-    topReasons: selfResult.reasons.slice(0, 3),
+    summary: selfRow.summary,
+    status: selfRow.status,
+    webUrl: selfRow.webUrl,
+    link: mdLink(key, selfRow.webUrl),
+    score: selfRow.score,
+    rawScore: selfRow.rawScore,
+    verdict: selfRow.verdict,
+    confidence: selfRow.confidence,
+    topReasons: selfRow.reasons.slice(0, 3),
     blockers,
     notes,
   };
@@ -373,6 +383,7 @@ export async function releaseVersion(payload) {
   if (truncated) notes.push(`at least ${issues.length} items are in ${version}; only the first ${issues.length} were scored`);
 
   const { rows: scored, partial } = await scoreBatch(issues, notes, { deadline });
+  logScoreRows(scored);
   const isDoneRow = (r) => isDoneStatus(r.status, r.statusCategory);
   const isShippedDone = (r) => isDoneRow(r) && !isClosedNotShipped(r.resolution);
   const done = scored.filter(isShippedDone).length;
@@ -405,6 +416,7 @@ export async function releaseVersion(payload) {
 
   log("release-version", { ms: Date.now() - t0, version, total: issues.length, verdict, provisional, withUrl: scored.filter((r) => r.webUrl).length, notes: notes.length });
   return {
+    build: BUILD_ID,
     headline,
     release: version,
     total: issues.length,
@@ -495,5 +507,5 @@ export async function teamOverload(payload) {
       : `${team.name}: ${overloaded.map((r) => `${r.name} (${r.openCount})`).join(", ")} are overloaded ${checkedClause}. Counts include only work items you can see.`;
 
   log("team-overload", { ms: Date.now() - t0, team: team.name, members: rows.length, overloaded: overloaded.length, maxOpen, failedReads, notes: notes.length });
-  return { headline, team: team.name, members: rows, notes };
+  return { build: BUILD_ID, headline, team: team.name, members: rows, notes };
 }

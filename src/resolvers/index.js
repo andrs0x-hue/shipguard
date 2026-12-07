@@ -4,14 +4,13 @@
 // The issue key comes from the panel context when available, or from the
 // payload when the frontend passes one explicitly. All reads run as the user
 // (api.asUser()), so the panel only ever shows what that person can see.
-// Enrichment + scoring live in src/enrich.js / src/scoring.js — the same
-// path the Rovo actions use, so the panel and the agent can never disagree.
+// Scoring lives in scoreRaw() (src/enrich.js) — the same path the Rovo
+// actions and the issue-context badge use, so the panel and the agent can
+// never disagree on the same live data.
 
 import Resolver from '@forge/resolver';
 import api, { route } from '@forge/api';
-import { normalizeJiraIssue } from '../scoring.js';
-import { enrichAndScore, enrichStaleDeps } from '../enrich.js';
-import { resolveWebUrl } from '../site.js';
+import { scoreRaw } from '../enrich.js';
 
 const resolver = new Resolver();
 
@@ -27,11 +26,8 @@ resolver.define('getShipScore', async (req) => {
   if (!res.ok) return { error: `Could not read ${key} (${res.status}).` };
 
   const raw = await res.json();
-  const normalized = normalizeJiraIssue(raw);
-  await resolveWebUrl(normalized, raw.self);
-  await enrichStaleDeps([normalized], notes);
-  const result = await enrichAndScore(normalized, { notes });
-  return { key, summary: normalized.summary, status: normalized.status, webUrl: normalized.webUrl, ...result, notes };
+  const row = await scoreRaw(raw, { notes });
+  return { ...row, notes };
 });
 
 export const handler = resolver.getDefinitions();
