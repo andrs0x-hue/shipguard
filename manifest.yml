@@ -1,0 +1,115 @@
+# ShipGuard — Go/No-Go ship confidence for Jira (CODEGEIST 2026).
+# Category: Apps for Software Teams. Targets two bonuses: Best Agents
+# (Rovo/Assignable agents) and Best Teamwork Graph integration.
+#
+# NOTE: `app.id` is intentionally absent. `forge create` registers the app and
+# writes `app.id: ari:cloud:ecosystem::app/<uuid>` here. Do not invent one.
+# Run `forge create` (needs login) and copy the generated id into this file,
+# or re-run `forge create` and merge these modules into the generated app.
+#
+# Scopes: 9 total (tutorial baseline was 8; +read:jql:jira for the JQL search in
+# riskiestIssues — `search:jira` is NOT a valid Forge scope, manifest validation
+# rejects it; read:jira-work covers searching issues and read:jql:jira covers JQL.)
+# read:jira-work, so no Confluence scope is needed. All reads are asUser().
+
+modules:
+  jira:issuePanel:
+    - key: shipguard-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: ShipGuard
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  rovo:agent:
+    - key: shipguard-agent
+      name: ShipGuard
+      description: Answers what's blocking a release, which issues are riskiest to
+        ship, and who is overloaded — from Jira and the Teamwork Graph.
+      prompt: resource:agent-prompt;prompt.md
+      conversationStarters:
+        - What is blocking this release?
+        - Which issues are riskiest to ship?
+        - Who is overloaded on my team?
+      actions:
+        - riskiest-issues
+        - blocking-issues
+        - team-overload
+  action:
+    - key: riskiest-issues
+      name: Riskiest issues to ship
+      function: riskiestIssues
+      actionVerb: GET
+      description: Scores open work items with the ShipGuard Ship Score (0-100) and returns the riskiest first. Use for "which issues are riskiest to ship".
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: false
+          description: Jira project key, for example SHIP. Leave empty to score the
+            asker's own open items.
+        jql:
+          title: JQL
+          type: string
+          required: false
+          description: A full JQL query. Wins over projectKey when given.
+        maxResults:
+          title: Max results
+          type: number
+          required: false
+          description: How many riskiest items to return (1-25, default 10).
+    - key: blocking-issues
+      name: Blockers for a work item
+      function: blockingIssues
+      actionVerb: GET
+      description: Lists the open items blocking one Jira work item, with each blocker's Ship Score. Use for "what's blocking SHIP-12".
+      inputs:
+        issueKey:
+          title: Work item key
+          type: string
+          required: false
+          description: The Jira work item key, for example SHIP-12. Leave empty to use the
+            work item open on screen.
+    - key: team-overload
+      name: Team overload
+      function: teamOverload
+      actionVerb: GET
+      description: Lists team members and their open work item counts, flagging anyone with over 10 open items. Use for "who is overloaded".
+      inputs:
+        team:
+          title: Team name
+          type: string
+          required: false
+          description: The team's name, or part of it. Leave empty for the team of the
+            user who is asking.
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: riskiestIssues
+      handler: index.riskiestIssues
+    - key: blockingIssues
+      handler: index.blockingIssues
+    - key: teamOverload
+      handler: index.teamOverload
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+  - key: agent-prompt
+    path: prompts
+permissions:
+  scopes:
+    - read:jira-user
+    - read:jira-work
+    - read:jql:jira
+    - read:graph:issue:jira
+    - read:graph:issue-status:jira
+    - read:graph:issue-comment:jira
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+    - read:graph:goal:atlassian
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/a9180adf-60b7-46f8-a750-7e400cc4f42d
