@@ -19,6 +19,7 @@
 //   Graph API as the app is undocumented and untested, so this uses asUser().
 
 import api from "@forge/api";
+import { isDoneStatus } from "./scoring.js";
 
 const OP_PREFIX = "shipguard_";
 
@@ -91,6 +92,63 @@ export async function twgAll(opName, query, variables, field, maxPages = 4) {
   }
 
   return { ok: true, nodes, complete: false, error: "stopped-after-max-pages" };
+}
+
+// Count a person's OPEN assigned work, paging the Teamwork Graph until the
+// count passes `stopAbove` — past 20 the overload band is already decided,
+// so there is no point reading more pages. Returns
+// { count, lowerBound, complete, error, sample }: `sample` is the first few
+// open nodes (for display), `lowerBound` is true when the count may be
+// understated (stopped early, or more pages exist than we read), and
+// `complete` is false when a page failed or maxPages ran out with more
+// pages left. Callers must surface lowerBound in their notes, never present
+// the count as exact when it is not.
+export async function assignedWorkOpen(accountId, { maxPages = 4, stopAbove = 20, sampleSize = 5 } = {}) {
+  let count = 0;
+  let lowerBound = false;
+  let complete = true;
+  let error = null;
+  const sample = [];
+  let after = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    const r = await twg("assignedWork", Q.assignedWork, { userId: userAri(accountId), first: PAGE_SIZE, after });
+    if (!r.ok) {
+      complete = false;
+      error = r.error;
+      // A page that came back empty because of rate limiting is "could not
+      // read", never "nothing there" — but nodes already counted stay valid.
+      lowerBound = true;
+      break;
+    }
+    const conn = r.data?.atlassianUserAssignedJiraWorkItems;
+    if (!conn || !Array.isArray(conn.edges)) {
+      complete = false;
+      error = "no-connection";
+      lowerBound = true;
+      break;
+    }
+    for (const e of conn.edges) {
+      const n = e?.node;
+      if (!n) continue;
+      if (isDoneStatus(n.status?.name, n.status?.statusCategory?.key)) continue;
+      count += 1;
+      if (sample.length < sampleSize) sample.push(n);
+      if (count > stopAbove) {
+        // Band already decided (>20); the true count is at least this.
+        lowerBound = true;
+        return { count, lowerBound, complete, error, sample };
+      }
+    }
+    if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) return { count, lowerBound, complete, error, sample };
+    after = conn.pageInfo.endCursor;
+  }
+
+  // Ran out of pages while the graph says there is more: the count is a
+  // lower bound, not the total.
+  complete = false;
+  lowerBound = true;
+  return { count, lowerBound, complete, error, sample };
 }
 
 export const Q = {

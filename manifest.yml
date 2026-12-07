@@ -2,15 +2,17 @@
 # Category: Apps for Software Teams. Targets two bonuses: Best Agents
 # (Rovo/Assignable agents) and Best Teamwork Graph integration.
 #
-# NOTE: `app.id` is intentionally absent. `forge create` registers the app and
-# writes `app.id: ari:cloud:ecosystem::app/<uuid>` here. Do not invent one.
-# Run `forge create` (needs login) and copy the generated id into this file,
-# or re-run `forge create` and merge these modules into the generated app.
-#
 # Scopes: 9 total (tutorial baseline was 8; +read:jql:jira for the JQL search in
 # riskiestIssues — `search:jira` is NOT a valid Forge scope, manifest validation
 # rejects it; read:jira-work covers searching issues and read:jql:jira covers JQL.)
 # read:jira-work, so no Confluence scope is needed. All reads are asUser().
+#
+# Timeouts: `timeoutSeconds` is NOT set on any function — manifest
+# validation rejects it for action functions ("not referenced by a consumer
+# module"); action invocations already get the 55-second Forge limit by
+# default, and the panel resolver keeps the 25-second UI default. The
+# actions self-limit to a 45-second scoring budget and return partial
+# results with a note instead of timing out.
 
 modules:
   jira:issuePanel:
@@ -79,8 +81,13 @@ modules:
         version:
           title: Fix version name
           type: string
-          required: false
+          required: true
           description: The fix version name, for example v2.4.
+        projectKey:
+          title: Project key
+          type: string
+          required: false
+          description: Jira project key, for example SHIP. Leave empty to match the version name across all projects (same-named versions in different projects are merged).
     - key: team-overload
       name: Team overload
       function: teamOverload

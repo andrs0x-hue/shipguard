@@ -18,9 +18,12 @@
 //   4. Assignee load: Teamwork Graph assigned-work count, memoized once per
 //      distinct assignee in the caller's cache Map, so a batch of issues
 //      sharing one assignee reads the graph once.
+//   5. Epic child progress: one `parent = KEY` JQL over the Epic's child
+//      stories, so the SUBTASKS signal measures real Epic progress instead
+//      of always reading "No sub-tasks".
 
 import api, { route } from "@forge/api";
-import { twgAll, Q, userAri } from "./twg.js";
+import { twgAll, Q, userAri, assignedWorkOpen } from "./twg.js";
 import { scoreIssue, TEST_PLAN_RE, isDoneStatus } from "./scoring.js";
 
 const STALE_DAYS = 14;
@@ -29,14 +32,22 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 // Open items assigned to one person, via the Teamwork Graph. `cache` maps
 // accountId -> open count and is shared across a whole action invocation,
 // so the graph is read once per distinct assignee, not once per issue.
+// A lower-bound count is only used when it already decides the band
+// (above 20 is severely overloaded whatever the true total is); anything
+// else that may be understated is returned as null ("unknown"), never as a
+// precise-looking number.
 export async function assigneeOpenCount(accountId, cache, notes) {
   if (cache.has(accountId)) return cache.get(accountId);
-  const r = await twgAll("assignedWork", Q.assignedWork, { userId: userAri(accountId) }, "atlassianUserAssignedJiraWorkItems", 1);
+  const r = await assignedWorkOpen(accountId, { maxPages: 4, stopAbove: 20 });
   let count = null;
-  if (r.ok) {
-    count = r.nodes.filter((n) => !isDoneStatus(n.status?.name, n.status?.statusCategory?.key)).length;
-  } else {
+  if (r.error) {
     notes.push(`assignee workload could not be read: ${r.error}`);
+  } else if (!r.lowerBound || r.count > 20) {
+    count = r.count;
+  } else {
+    // Paging stopped early with more pages left: the true count is at least
+    // this, but the band is not decided — report unknown, not a guess.
+    notes.push(`assignee workload for ${accountId} may be incomplete (at least ${r.count} open items); treating as unknown`);
   }
   cache.set(accountId, count);
   return count;
@@ -96,6 +107,29 @@ async function hasConfluenceLink(key, notes) {
   }
 }
 
+// Child progress for an Epic: Jira Epics carry no sub-tasks field, so the
+// SUBTASKS signal would always read "No sub-tasks". One `parent = KEY`
+// JQL returns the Epic's child stories; their done/open split is the
+// Epic's real progress. Returns { total, done } or null when the read fails
+// (the caller then leaves the normalized subtasks as they are).
+async function epicChildCounts(key, notes) {
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${`parent = ${key}`}&maxResults=100&fields=status`);
+    if (!res.ok) {
+      notes.push(`child stories for Epic ${key} could not be read (${res.status})`);
+      return null;
+    }
+    const rows = (await res.json()).issues || [];
+    return {
+      total: rows.length,
+      done: rows.filter((r) => isDoneStatus(r?.fields?.status?.name, r?.fields?.status?.statusCategory?.key)).length,
+    };
+  } catch (e) {
+    notes.push(`child stories for Epic ${key} could not be read`);
+    return null;
+  }
+}
+
 // Score one normalized issue end to end: enrich (test plan, assignee load,
 // Confluence link for Epics) then score. Assumes enrichStaleDeps() already
 // ran for this issue's batch — if it did not, stale dependencies stay
@@ -111,6 +145,8 @@ export async function enrichAndScore(normalized, { cache = new Map(), notes = []
   if (String(normalized.issueType || "").toLowerCase() === "epic" && normalized.key) {
     const linked = await hasConfluenceLink(normalized.key, notes);
     if (linked !== undefined) normalized.linkedConfluence = linked;
+    const children = await epicChildCounts(normalized.key, notes);
+    if (children) normalized.subtasks = children;
   }
 
   return scoreIssue(normalized, now);

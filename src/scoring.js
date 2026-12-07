@@ -43,8 +43,16 @@ export function bandFor(score) {
 const DONE_STATUS_NAMES = new Set(['done', 'closed', 'resolved', 'complete', 'completed']);
 
 export function isDoneStatus(statusName, statusCategoryKey) {
-  if (String(statusCategoryKey || '').toLowerCase() === 'done') return true;
+  const cat = String(statusCategoryKey || '').toLowerCase();
+  if (cat) return cat === 'done'; // category is authoritative when present
   return DONE_STATUS_NAMES.has(String(statusName || '').toLowerCase());
+}
+
+// An owner only counts when the assignee is active. A deactivated account
+// (someone who left) is nobody accountable — the item is unowned.
+function hasActiveOwner(issue) {
+  const a = issue.assignee;
+  return Boolean(a && (a.accountId || a.displayName) && a.active !== false);
 }
 
 export function isTodoStatus(statusName, statusCategoryKey) {
@@ -61,7 +69,7 @@ function daysSince(isoDate, now) {
   return Number.isFinite(d) ? d : null;
 }
 
-export const TEST_PLAN_RE = /test plan|test-plan|testplan|how to test|testing notes|qa notes/i;
+export const TEST_PLAN_RE = /\b(test[\s-]?plan|how to test|testing notes|qa notes)\b/i;
 
 function hasTestPlan(issue) {
   if (issue.testPlan) return true;
@@ -86,7 +94,7 @@ export const SIGNALS = [
   {
     code: 'NO_OWNER',
     evaluate: (issue) => {
-      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      const hasOwner = hasActiveOwner(issue);
       return hasOwner
         ? { state: 'clear', points: 0, label: 'Has an owner' }
         : { state: 'fired', points: 25, label: 'No owner — nobody is accountable for shipping this' };
@@ -95,7 +103,7 @@ export const SIGNALS = [
   {
     code: 'HIGH_PRIORITY_NO_OWNER',
     evaluate: (issue) => {
-      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      const hasOwner = hasActiveOwner(issue);
       if (hasOwner) return null; // only meaningful for unowned items
       const prio = String(issue.priority || '').toLowerCase();
       if (!prio) return { state: 'unknown', points: 0, label: 'Priority unknown — cannot judge unowned risk' };
@@ -107,6 +115,7 @@ export const SIGNALS = [
   {
     code: 'NO_TEST_PLAN',
     evaluate: (issue) => {
+      if (['epic', 'sub-task', 'subtask'].includes(String(issue.issueType || '').toLowerCase())) return null;
       if (issue.testPlan === true) return { state: 'clear', points: 0, label: 'Has a test plan' };
       if (issue.testPlan === false) return { state: 'fired', points: 15, label: 'No test plan — no evidence this was verified' };
       // testPlan unknown: the description text can still prove one exists.
@@ -137,7 +146,7 @@ export const SIGNALS = [
       // Only meaningful when blockers exist: [] means "blockers exist and
       // all moved recently", undefined means the freshness read never ran
       // or failed. Set by the enricher (one batched JQL over the blocker keys).
-      const hasBlockers = Array.isArray(issue.blockedBy) && issue.blockedBy.length > 0;
+      const hasBlockers = openBlockers(issue.blockedBy).length > 0;
       if (!hasBlockers) return null;
       if (!Array.isArray(issue.staleDependencies)) return { state: 'unknown', points: 0, label: 'Blocker freshness unknown' };
       if (issue.staleDependencies.length === 0) return { state: 'clear', points: 0, label: 'Dependencies are moving' };
@@ -162,7 +171,7 @@ export const SIGNALS = [
   {
     code: 'ASSIGNEE_OVERLOAD',
     evaluate: (issue) => {
-      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      const hasOwner = hasActiveOwner(issue);
       if (!hasOwner) return null; // only meaningful for owned items
       if (typeof issue.assigneeOpenCount !== 'number') return { state: 'unknown', points: 0, label: 'Assignee workload unknown' };
       if (issue.assigneeOpenCount > 20) return { state: 'fired', points: 15, label: 'Assignee has 21+ open items — severely overloaded' };
@@ -202,22 +211,22 @@ const CAPS = [
     code: 'CAP_OPEN_BLOCKER',
     limit: 79,
     applies: (issue) => openBlockers(issue.blockedBy).length > 0,
-    label: 'Capped at 79: blocked by an open work item',
+    desc: 'blocked by an open work item',
   },
   {
     code: 'CAP_UNOWNED_HIGH',
     limit: 49,
     applies: (issue) => {
-      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      const hasOwner = hasActiveOwner(issue);
       return !hasOwner && HIGH_PRIORITIES.has(String(issue.priority || '').toLowerCase());
     },
-    label: 'Capped at 49: unowned high-priority item',
+    desc: 'unowned high-priority item',
   },
   {
     code: 'CAP_TODO',
     limit: 79,
     applies: (issue) => isTodoStatus(issue.status, issue.statusCategory),
-    label: 'Capped at 79: work has not started (To Do)',
+    desc: 'work has not started (To Do)',
   },
 ];
 
@@ -276,15 +285,17 @@ export function scoreIssue(issue = {}, now = new Date()) {
   const capDetails = [];
   for (const cap of CAPS) {
     if (cap.applies(issue) && score > cap.limit) {
-      capDetails.push({ code: cap.code, label: cap.label, points: score - cap.limit, state: 'capped' });
+      capDetails.push({ code: cap.code, label: `Capped at ${cap.limit}: ${cap.desc} (${score} → ${cap.limit})`, points: score - cap.limit, state: 'capped' });
       score = cap.limit;
     }
   }
   score = Math.max(0, Math.min(100, score));
 
-  // Reasons: fired signals + applied caps, most expensive first.
+  // Reasons: fired signals + applied caps, most expensive first. A cap's
+  // label already carries its "(before → limit)" transition, so it gets no
+  // redundant "(-N)" suffix.
   const reasonEntries = [...details.filter((d) => d.state === 'fired'), ...capDetails].sort((a, b) => b.points - a.points);
-  const reasons = reasonEntries.map((d) => `${d.label} (-${d.points})`);
+  const reasons = reasonEntries.map((d) => (d.state === 'capped' ? d.label : `${d.label} (-${d.points})`));
 
   const evaluated = details.filter((d) => d.state === 'fired' || d.state === 'clear').length;
   const applicable = details.length; // evaluated + unknown; not-applicable signals never enter details
@@ -334,6 +345,15 @@ export function browseUrl(issueJson) {
  * enriched by the caller (see enrich.js) and left undefined here when the
  * raw payload cannot prove them.
  */
+function adfText(node) {
+  if (!node) return '';
+  if (typeof node.text === 'string') return node.text;
+
+  const kids = Array.isArray(node.content) ? node.content.map(adfText).filter(Boolean) : [];
+
+  return kids.join(['paragraph', 'heading', 'listItem', 'tableCell', 'tableRow'].includes(node.type) ? ' ' : '\n');
+}
+
 export function normalizeJiraIssue(jiraIssue) {
   const f = jiraIssue?.fields || {};
   const links = Array.isArray(f.issuelinks) ? f.issuelinks : [];
@@ -351,14 +371,19 @@ export function normalizeJiraIssue(jiraIssue) {
     webUrl: browseUrl(jiraIssue),
     status: f.status?.name || null,
     statusCategory: f.status?.statusCategory?.key || null,
+    // Resolution matters for release reporting: an item closed as Won't Do
+    // or Duplicate is Done by category but did not ship.
+    resolution: f.resolution?.name || null,
     issueType: f.issuetype?.name || null,
     priority: f.priority?.name || null,
-    assignee: f.assignee ? { accountId: f.assignee.accountId, displayName: f.assignee.displayName } : null,
+    // active is kept so a deactivated assignee counts as unowned. The REST
+    // payload may omit it; undefined means "not known", never "inactive".
+    assignee: f.assignee ? { accountId: f.assignee.accountId, displayName: f.assignee.displayName, active: f.assignee.active } : null,
     reporter: f.reporter ? { accountId: f.reporter.accountId, displayName: f.reporter.displayName } : null,
     // Undefined = "unknown, don't penalize": the enricher fills these in.
     testPlan: undefined,
     description: f.description?.content
-      ? f.description.content.flatMap((b) => (b.content || []).map((c) => c.text || '')).join('\n')
+      ? adfText(f.description)
       : typeof f.description === 'string'
         ? f.description
         : undefined,

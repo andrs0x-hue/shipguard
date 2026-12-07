@@ -113,7 +113,7 @@ describe('scoreIssue', () => {
   });
 
   it('returns 100 / GO for a Done issue regardless of missing signals', () => {
-    const r = scoreIssue({ ...cleanIssue(), status: 'Done', assignee: null, testPlan: false }, NOW);
+    const r = scoreIssue({ ...cleanIssue(), status: 'Done', statusCategory: 'done', assignee: null, testPlan: false }, NOW);
     assert.equal(r.score, 100);
     assert.equal(r.verdict, 'GO');
   });
@@ -296,7 +296,7 @@ describe('golden: raw JSON -> normalize -> score', () => {
     assert.equal(r.rawScore, 100);
     assert.equal(r.score, 79);
     assert.equal(r.verdict, 'CAUTION');
-    assert.deepEqual(r.reasons, ['Capped at 79: work has not started (To Do) (-21)']);
+    assert.deepEqual(r.reasons, ['Capped at 79: work has not started (To Do) (100 → 79)']);
     assert.equal(r.evaluated, 5); // owner, test plan, blockers, staleness, subtasks
     assert.equal(r.applicable, 6); // + assignee load unknown (not enriched in this test)
     assert.equal(r.confidence, '5 of 6 applicable signals evaluated');
@@ -331,7 +331,7 @@ describe('golden: raw JSON -> normalize -> score', () => {
       'No owner — nobody is accountable for shipping this (-25)',
       'No test plan — no evidence this was verified (-15)',
       'High priority with no owner — risk is unowned (-10)',
-      'Capped at 49: unowned high-priority item (-1)',
+      'Capped at 49: unowned high-priority item (50 → 49)',
     ]);
     assert.equal(r.evaluated, 6);
     assert.equal(r.applicable, 6);
@@ -393,6 +393,154 @@ describe('invariants', () => {
         const two = scoreIssue({ ...base, ...risk, ...risk2 }, NOW).score;
         assert.ok(two <= one, `risks ${JSON.stringify(risk)} + ${JSON.stringify(risk2)} raised ${one} -> ${two}`);
       }
+    }
+  });
+});
+
+import { isDoneStatus, TEST_PLAN_RE } from '../src/scoring.js';
+
+describe('round-3 regressions', () => {
+  it('isDoneStatus: category wins when present, name is only a fallback', () => {
+    assert.equal(isDoneStatus('Done', 'indeterminate'), false);
+    assert.equal(isDoneStatus('Released', 'done'), true);
+    assert.equal(isDoneStatus('Done', null), true);
+    assert.equal(isDoneStatus('Backlog', null), false);
+  });
+
+  it('an In Progress item named "Done" is NOT treated as shipped', () => {
+    const r = scoreIssue({ ...cleanIssue(), status: 'Done', statusCategory: 'indeterminate', assignee: null, priority: 'High', testPlan: false }, NOW);
+    assert.equal(r.verdict, 'NO-GO');
+  });
+
+  it('test-plan regex needs whole words', () => {
+    assert.equal(TEST_PLAN_RE.test('Follow the latest plan from product'), false);
+    assert.equal(TEST_PLAN_RE.test('contest planning'), false);
+    assert.equal(TEST_PLAN_RE.test('Test plan: run the suite'), true);
+    assert.equal(TEST_PLAN_RE.test('test-plan'), true);
+  });
+
+  it('only-Done blockers: stale-dependency is not applicable, confidence stays complete', () => {
+    const r = scoreIssue({ ...cleanIssue(), blockedBy: [{ key: 'B', open: false }] }, NOW);
+    assert.equal(r.evaluated, r.applicable);
+  });
+
+  it('ADF bullet-list test plan is visible to the regex', () => {
+    const adf = { content: [{ type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Test plan: run the suite' }] }] }] }] };
+    const n = normalizeJiraIssue({ key: 'P-4', fields: { description: adf } });
+    assert.equal(TEST_PLAN_RE.test(n.description), true);
+  });
+
+  it('Epics and Sub-tasks are not penalised for a missing test plan', () => {
+    assert.equal(scoreIssue({ ...cleanIssue(), issueType: 'Epic', linkedConfluence: true, testPlan: false }, NOW).score, 100);
+    assert.equal(scoreIssue({ ...cleanIssue(), issueType: 'Sub-task', testPlan: false }, NOW).score, 100);
+  });
+});
+
+describe('stale-dependency signal', () => {
+  const withBlocker = (staleDependencies) => ({
+    ...cleanIssue(),
+    blockedBy: [{ key: 'B-1', open: true }],
+    staleDependencies,
+  });
+
+  it('fires -10 when a blocker has not moved in 14+ days', () => {
+    const r = scoreIssue(withBlocker(['B-1']), NOW);
+    const d = r.details.find((x) => x.code === 'STALE_DEPENDENCY');
+    assert.equal(d.state, 'fired');
+    assert.equal(d.points, 10);
+    assert.match(d.label, /B-1/);
+  });
+
+  it('is clear when blockers exist and all moved recently', () => {
+    const r = scoreIssue(withBlocker([]), NOW);
+    const d = r.details.find((x) => x.code === 'STALE_DEPENDENCY');
+    assert.equal(d.state, 'clear');
+    assert.equal(d.points, 0);
+  });
+
+  it('is unknown (no penalty, lower confidence) when the freshness read never ran', () => {
+    const r = scoreIssue(withBlocker(undefined), NOW);
+    const d = r.details.find((x) => x.code === 'STALE_DEPENDENCY');
+    assert.equal(d.state, 'unknown');
+    assert.equal(d.points, 0);
+    assert.ok(r.applicable > r.evaluated);
+  });
+
+  it('does not apply when there are no blockers at all', () => {
+    const r = scoreIssue(cleanIssue(), NOW);
+    assert.equal(r.details.find((x) => x.code === 'STALE_DEPENDENCY'), undefined);
+  });
+});
+
+describe('deactivated assignees and resolutions', () => {
+  it('a deactivated assignee counts as unowned', () => {
+    const r = scoreIssue({ ...cleanIssue(), assignee: { accountId: 'gone', displayName: 'Gone', active: false }, priority: 'High' }, NOW);
+    assert.equal(r.score, 49);
+    assert.equal(r.verdict, 'NO-GO');
+    assert.match(r.reasons.join(' '), /No owner/);
+  });
+
+  it('a deactivated assignee on a Medium item still loses the 25 owner points', () => {
+    const r = scoreIssue({ ...cleanIssue(), assignee: { accountId: 'gone', displayName: 'Gone', active: false } }, NOW);
+    assert.equal(r.score, 75);
+    assert.equal(r.verdict, 'CAUTION');
+  });
+
+  it('an explicitly active assignee still counts as an owner', () => {
+    const r = scoreIssue({ ...cleanIssue(), assignee: { accountId: 'a', displayName: 'A', active: true } }, NOW);
+    assert.equal(r.score, 100);
+  });
+
+  it('normalize keeps assignee.active and the resolution name', () => {
+    const raw = {
+      key: 'P-9',
+      fields: {
+        status: { name: 'Done', statusCategory: { key: 'done' } },
+        resolution: { name: "Won't Do" },
+        assignee: { accountId: 'gone', displayName: 'Gone', active: false },
+      },
+    };
+    const n = normalizeJiraIssue(raw);
+    assert.equal(n.assignee.active, false);
+    assert.equal(n.resolution, "Won't Do");
+  });
+});
+
+describe('policy invariants (semantic, not circular)', () => {
+  const open = [{ key: 'X', open: true }];
+  const combos = [];
+  for (const assignee of [null, { accountId: 'a', displayName: 'A' }])
+    for (const priority of ['Low', 'High', 'Critical'])
+      for (const testPlan of [true, false])
+        for (const blockedBy of [[], open, [{ key: 'X', open: false }]])
+          for (const st of [{ status: 'To Do', statusCategory: 'new' }, { status: 'In Progress', statusCategory: 'indeterminate' }, { status: 'Done', statusCategory: 'done' }])
+            for (const updated of [daysAgo(1), daysAgo(45)])
+              for (const assigneeOpenCount of [3, 15, 25])
+                for (const subtasks of [{ total: 0, done: 0 }, { total: 4, done: 0 }])
+                  combos.push({ ...cleanIssue(), assignee, priority, testPlan, blockedBy, updated, assigneeOpenCount, subtasks, ...st });
+
+  it('unowned high-priority open work is always NO-GO', () => {
+    for (const c of combos) {
+      if (c.statusCategory === 'done' || c.assignee || c.priority === 'Low') continue;
+      assert.ok(scoreIssue(c, NOW).score <= 49, JSON.stringify(c));
+    }
+  });
+
+  it('an open blocker is never GO; To Do is never GO', () => {
+    for (const c of combos) {
+      if (c.statusCategory === 'done') continue;
+      const r = scoreIssue(c, NOW);
+      if (c.blockedBy.some((b) => b.open)) assert.ok(r.score <= 79, JSON.stringify(c));
+      if (c.statusCategory === 'new') assert.ok(r.score <= 79, JSON.stringify(c));
+    }
+  });
+
+  it('listed reasons reconcile with the score', () => {
+    for (const c of combos) {
+      const r = scoreIssue(c, NOW);
+      if (c.statusCategory === 'done') continue;
+      const sum = r.details.filter((d) => d.state === 'fired' || d.state === 'capped').reduce((a, d) => a + d.points, 0);
+      assert.equal(r.score, Math.max(0, 100 - sum), JSON.stringify(c));
     }
   });
 });
