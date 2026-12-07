@@ -2,26 +2,25 @@
 // Run: npm test   (or: node --test test/)
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { scoreIssue, normalizeJiraIssue, bandFor } from '../src/scoring.js';
+import { scoreIssue, normalizeJiraIssue, bandFor, blockersOf } from '../src/scoring.js';
 
 const NOW = new Date('2026-12-07T10:00:00+07:00');
 const daysAgo = (n) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000).toISOString();
 
-// A clean, shippable issue: owner, test plan, reviewer, fresh, no blockers.
+// A clean, shippable issue: owner, test plan, fresh, no blockers. Status
+// In Progress, so no To Do cap applies.
 const cleanIssue = () => ({
   key: 'SHIP-1',
   status: 'In Progress',
+  statusCategory: 'indeterminate',
   issueType: 'Story',
   priority: 'Medium',
   assignee: { accountId: 'abc', displayName: 'Andi' },
   assigneeOpenCount: 3,
   testPlan: true,
   description: 'Adds checkout. Test plan: run the checkout suite.',
-  reviewers: ['reviewer-1'],
   blockedBy: [],
-  linkedConfluence: true,
   updated: daysAgo(1),
-  lastCommentAt: daysAgo(1),
   subtasks: { total: 2, done: 2 },
 });
 
@@ -40,8 +39,12 @@ describe('scoreIssue', () => {
   it('scores a clean issue 100 / GO with no reasons', () => {
     const r = scoreIssue(cleanIssue(), NOW);
     assert.equal(r.score, 100);
+    assert.equal(r.rawScore, 100);
     assert.equal(r.verdict, 'GO');
     assert.deepEqual(r.reasons, []);
+    assert.equal(r.evaluated, 6); // owner, test plan, blockers, overload, staleness, subtasks
+    assert.equal(r.applicable, 6); // high-priority-no-owner, stale-deps, Confluence do not apply here
+    assert.equal(r.confidence, '6 of 6 applicable signals evaluated');
   });
 
   it('deducts 25 for no owner, landing in CAUTION', () => {
@@ -51,10 +54,12 @@ describe('scoreIssue', () => {
     assert.match(r.reasons.join(' '), /No owner/);
   });
 
-  it('deducts an extra 10 for high priority with no owner', () => {
+  it('caps an unowned high-priority item at 49 / NO-GO', () => {
     const r = scoreIssue({ ...cleanIssue(), assignee: null, priority: 'Highest' }, NOW);
-    assert.equal(r.score, 65);
-    assert.match(r.reasons.join(' '), /High priority with no owner/);
+    assert.equal(r.rawScore, 65);
+    assert.equal(r.score, 49);
+    assert.equal(r.verdict, 'NO-GO');
+    assert.match(r.reasons.join(' '), /Capped at 49: unowned high-priority item/);
   });
 
   it('deducts 15 for a missing test plan', () => {
@@ -63,33 +68,44 @@ describe('scoreIssue', () => {
     assert.match(r.reasons.join(' '), /test plan/);
   });
 
-  it('deducts 10 for no reviewer', () => {
-    const r = scoreIssue({ ...cleanIssue(), reviewers: [] }, NOW);
-    assert.equal(r.score, 90);
-    assert.match(r.reasons.join(' '), /reviewer/);
-  });
-
-  it('deducts 20 per open blocker, capped at 30', () => {
-    const one = scoreIssue({ ...cleanIssue(), blockedBy: ['SHIP-9'] }, NOW);
-    assert.equal(one.score, 80);
-    const two = scoreIssue({ ...cleanIssue(), blockedBy: ['SHIP-9', 'SHIP-10'] }, NOW);
+  it('caps one open blocker at 79, two open blockers at 70', () => {
+    const one = scoreIssue({ ...cleanIssue(), blockedBy: [{ key: 'SHIP-9', open: true }] }, NOW);
+    assert.equal(one.rawScore, 80);
+    assert.equal(one.score, 79);
+    assert.equal(one.verdict, 'CAUTION');
+    assert.match(one.reasons.join(' '), /Capped at 79: blocked by an open work item/);
+    const two = scoreIssue({ ...cleanIssue(), blockedBy: [{ key: 'SHIP-9', open: true }, { key: 'SHIP-10', open: true }] }, NOW);
     assert.equal(two.score, 70);
     assert.match(two.reasons.join(' '), /Blocked by 2 open/);
   });
 
+  it('does not penalize blockers that are Done', () => {
+    const r = scoreIssue({ ...cleanIssue(), blockedBy: [{ key: 'SHIP-9', open: false }] }, NOW);
+    assert.equal(r.score, 100);
+    assert.deepEqual(r.reasons, []);
+  });
+
+  it('caps untouched work (To Do) at 79', () => {
+    const r = scoreIssue({ ...cleanIssue(), status: 'To Do', statusCategory: 'new' }, NOW);
+    assert.equal(r.rawScore, 100);
+    assert.equal(r.score, 79);
+    assert.equal(r.verdict, 'CAUTION');
+    assert.match(r.reasons.join(' '), /Capped at 79: work has not started/);
+  });
+
   it('goes NO-GO when risks stack up', () => {
     const r = scoreIssue(
-      { ...cleanIssue(), assignee: null, testPlan: false, reviewers: [], blockedBy: ['SHIP-9', 'SHIP-10'] },
+      { ...cleanIssue(), assignee: null, testPlan: false, blockedBy: [{ key: 'SHIP-9', open: true }, { key: 'SHIP-10', open: true }] },
       NOW
     );
-    assert.equal(r.score, 20);
+    assert.equal(r.score, 30);
     assert.equal(r.verdict, 'NO-GO');
-    assert.equal(r.reasons.length, 4);
+    assert.equal(r.reasons.length, 3);
   });
 
   it('clamps the score at 0', () => {
     const r = scoreIssue(
-      { ...cleanIssue(), assignee: null, priority: 'Critical', testPlan: false, reviewers: [], blockedBy: ['A', 'B', 'C'], linkedConfluence: false, updated: daysAgo(60), subtasks: { total: 5, done: 0 } },
+      { ...cleanIssue(), assignee: null, priority: 'Critical', testPlan: false, blockedBy: [{ key: 'A', open: true }, { key: 'B', open: true }, { key: 'C', open: true }], updated: daysAgo(60), subtasks: { total: 5, done: 0 } },
       NOW
     );
     assert.equal(r.score, 0);
@@ -102,6 +118,12 @@ describe('scoreIssue', () => {
     assert.equal(r.verdict, 'GO');
   });
 
+  it('returns 100 / GO for Done by status category even with an unfamiliar status name', () => {
+    const r = scoreIssue({ ...cleanIssue(), status: 'Finished-ish', statusCategory: 'done', assignee: null }, NOW);
+    assert.equal(r.score, 100);
+    assert.equal(r.verdict, 'GO');
+  });
+
   it('deducts for assignee overload bands', () => {
     assert.equal(scoreIssue({ ...cleanIssue(), assigneeOpenCount: 15 }, NOW).score, 90);
     assert.equal(scoreIssue({ ...cleanIssue(), assigneeOpenCount: 25 }, NOW).score, 85);
@@ -109,19 +131,40 @@ describe('scoreIssue', () => {
   });
 
   it('deducts for stale issues (14+ / 30+ days without update)', () => {
-    assert.equal(scoreIssue({ ...cleanIssue(), updated: daysAgo(20), lastCommentAt: daysAgo(1) }, NOW).score, 90);
-    assert.equal(scoreIssue({ ...cleanIssue(), updated: daysAgo(40), lastCommentAt: daysAgo(1) }, NOW).score, 85);
+    assert.equal(scoreIssue({ ...cleanIssue(), updated: daysAgo(20) }, NOW).score, 90);
+    assert.equal(scoreIssue({ ...cleanIssue(), updated: daysAgo(40) }, NOW).score, 85);
   });
 
-  it('deducts 8 when an Epic/Story has no linked Confluence decision', () => {
-    const r = scoreIssue({ ...cleanIssue(), linkedConfluence: false }, NOW);
+  it('applies the 14+ / 30+ thresholds inclusively at the boundary', () => {
+    assert.equal(scoreIssue({ ...cleanIssue(), updated: daysAgo(14) }, NOW).score, 90);
+    assert.equal(scoreIssue({ ...cleanIssue(), updated: daysAgo(30) }, NOW).score, 85);
+    assert.equal(scoreIssue({ ...cleanIssue(), updated: daysAgo(13) }, NOW).score, 100);
+  });
+
+  it('deducts 8 when an Epic has no linked Confluence decision', () => {
+    const r = scoreIssue({ ...cleanIssue(), issueType: 'Epic', linkedConfluence: false }, NOW);
     assert.equal(r.score, 92);
     assert.match(r.reasons.join(' '), /Confluence/);
   });
 
-  it('deducts 5 when a release-tracked item has no fix version or due date', () => {
-    const r = scoreIssue({ ...cleanIssue(), inRelease: true, fixVersions: [], dueDate: null }, NOW);
-    assert.equal(r.score, 95);
+  it('does not penalize a Story for a missing Confluence link', () => {
+    const r = scoreIssue({ ...cleanIssue(), linkedConfluence: false }, NOW);
+    assert.equal(r.score, 100);
+  });
+
+  it('sorts reasons most expensive first', () => {
+    const r = scoreIssue({ ...cleanIssue(), assignee: null, testPlan: false }, NOW);
+    assert.deepEqual(r.reasons, ['No owner — nobody is accountable for shipping this (-25)', 'No test plan — no evidence this was verified (-15)']);
+  });
+
+  it('counts unknown data as unevaluated, not as safe', () => {
+    // No assignee count, no updated date, no test-plan info at all: only the
+    // owner signal can be evaluated.
+    const r = scoreIssue({ key: 'X-1', status: 'In Progress', assignee: { accountId: 'a' } }, NOW);
+    assert.equal(r.evaluated, 1);
+    assert.equal(r.applicable, 6); // test plan, blockers, workload, staleness, subtasks unknown
+    assert.equal(r.confidence, '1 of 6 applicable signals evaluated');
+    assert.equal(r.score, 100); // nothing fired — but confidence says why
   });
 });
 
@@ -129,6 +172,7 @@ describe('normalizeJiraIssue', () => {
   it('maps a raw Jira REST issue to the normalized shape', () => {
     const raw = {
       key: 'SHIP-42',
+      self: 'https://andrs0x.atlassian.net/rest/api/3/issue/10042',
       fields: {
         summary: 'Checkout fails on retry',
         status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
@@ -137,6 +181,7 @@ describe('normalizeJiraIssue', () => {
         assignee: { accountId: 'u1', displayName: 'Andi' },
         reporter: { accountId: 'u2', displayName: 'Budi' },
         labels: ['payments'],
+        description: 'Checkout fails on retry. Test plan: retry checkout 3 times.',
         created: '2026-12-01T00:00:00.000+0700',
         updated: '2026-12-06T00:00:00.000+0700',
         duedate: null,
@@ -146,7 +191,8 @@ describe('normalizeJiraIssue', () => {
           { fields: { status: { name: 'In Progress' } } },
         ],
         issuelinks: [
-          { type: { name: 'blocks' }, inwardIssue: { key: 'SHIP-7' } },
+          { type: { name: 'blocks' }, inwardIssue: { key: 'SHIP-7', fields: { status: { name: 'Done', statusCategory: { key: 'done' } } } } },
+          { type: { name: 'blocks' }, inwardIssue: { key: 'SHIP-9', fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } } },
           { type: { name: 'relates to' }, outwardIssue: { key: 'SHIP-8' } },
         ],
       },
@@ -154,10 +200,15 @@ describe('normalizeJiraIssue', () => {
     const n = normalizeJiraIssue(raw);
     assert.equal(n.key, 'SHIP-42');
     assert.equal(n.status, 'In Progress');
+    assert.equal(n.statusCategory, 'indeterminate');
     assert.equal(n.issueType, 'Story');
     assert.equal(n.priority, 'High');
     assert.equal(n.assignee.displayName, 'Andi');
-    assert.deepEqual(n.blockedBy, ['SHIP-7']);
+    assert.equal(n.webUrl, 'https://andrs0x.atlassian.net/browse/SHIP-42');
+    assert.deepEqual(n.blockedBy, [
+      { key: 'SHIP-7', open: false },
+      { key: 'SHIP-9', open: true },
+    ]);
     assert.deepEqual(n.subtasks, { total: 2, done: 1 });
     assert.deepEqual(n.fixVersions, ['v2.4']);
   });
@@ -168,5 +219,180 @@ describe('normalizeJiraIssue', () => {
     assert.equal(n.assignee, null);
     assert.deepEqual(n.blockedBy, []);
     assert.deepEqual(n.subtasks, { total: 0, done: 0 });
+  });
+
+  it('treats a blocker with no visible status as open', () => {
+    assert.deepEqual(blockersOf([{ type: { name: 'blocks' }, inwardIssue: { key: 'SHIP-9' } }]), [
+      { key: 'SHIP-9', open: true },
+    ]);
+  });
+});
+
+describe('golden: raw JSON -> normalize -> score', () => {
+  it('scores SHIP-42 exactly: 75 / CAUTION (one open blocker, one sub-task open)', () => {
+    const raw = {
+      key: 'SHIP-42',
+      self: 'https://andrs0x.atlassian.net/rest/api/3/issue/10042',
+      fields: {
+        summary: 'Checkout fails on retry',
+        status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } },
+        issuetype: { name: 'Story' },
+        priority: { name: 'High' },
+        assignee: { accountId: 'u1', displayName: 'Andi' },
+        reporter: { accountId: 'u2', displayName: 'Budi' },
+        labels: ['payments'],
+        description: 'Checkout fails on retry. Test plan: retry checkout 3 times.',
+        created: '2026-12-01T00:00:00.000+0700',
+        updated: '2026-12-06T00:00:00.000+0700',
+        duedate: null,
+        fixVersions: [{ name: 'v2.4' }],
+        subtasks: [
+          { fields: { status: { name: 'Done' } } },
+          { fields: { status: { name: 'In Progress' } } },
+        ],
+        issuelinks: [
+          { type: { name: 'blocks' }, inwardIssue: { key: 'SHIP-7', fields: { status: { name: 'Done', statusCategory: { key: 'done' } } } } },
+          { type: { name: 'blocks' }, inwardIssue: { key: 'SHIP-9', fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } } },
+        ],
+      },
+    };
+    const r = scoreIssue(normalizeJiraIssue(raw), NOW);
+    assert.equal(r.rawScore, 75);
+    assert.equal(r.score, 75);
+    assert.equal(r.verdict, 'CAUTION');
+    assert.deepEqual(r.reasons, [
+      'Blocked by 1 open work item (SHIP-9) (-20)',
+      'Sub-tasks still open (-5)',
+    ]);
+    assert.equal(r.evaluated, 5); // owner, test plan, blocker, staleness, subtasks
+    assert.equal(r.applicable, 7); // + stale-deps and assignee load unknown (not enriched in this test)
+    assert.equal(r.confidence, '5 of 7 applicable signals evaluated');
+  });
+
+  it('KAN-4 (To Do, assigned, test plan) is 79 / CAUTION after the To Do cap — not 100', () => {
+    const raw = {
+      key: 'KAN-4',
+      self: 'https://andrs0x.atlassian.net/rest/api/3/issue/10004',
+      fields: {
+        summary: 'Demo GO checkout flow',
+        status: { name: 'To Do', statusCategory: { key: 'new' } },
+        issuetype: { name: 'Task' },
+        priority: { name: 'Medium' },
+        assignee: { accountId: 'u-andre', displayName: 'Andre Andrs' },
+        reporter: { accountId: 'u-andre', displayName: 'Andre Andrs' },
+        labels: [],
+        description: { content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Checkout flow. Test plan: run the checkout suite on staging.' }] }] },
+        created: '2026-12-07T00:00:00.000+0700',
+        updated: daysAgo(1),
+        duedate: null,
+        fixVersions: [],
+        subtasks: [],
+        issuelinks: [],
+      },
+    };
+    const n = normalizeJiraIssue(raw);
+    assert.equal(n.webUrl, 'https://andrs0x.atlassian.net/browse/KAN-4');
+    const r = scoreIssue(n, NOW);
+    assert.equal(r.rawScore, 100);
+    assert.equal(r.score, 79);
+    assert.equal(r.verdict, 'CAUTION');
+    assert.deepEqual(r.reasons, ['Capped at 79: work has not started (To Do) (-21)']);
+    assert.equal(r.evaluated, 5); // owner, test plan, blockers, staleness, subtasks
+    assert.equal(r.applicable, 6); // + assignee load unknown (not enriched in this test)
+    assert.equal(r.confidence, '5 of 6 applicable signals evaluated');
+  });
+
+  it('KAN-8 (unassigned, High, no test plan) is 49 / NO-GO after the unowned-high cap', () => {
+    const raw = {
+      key: 'KAN-8',
+      self: 'https://andrs0x.atlassian.net/rest/api/3/issue/10008',
+      fields: {
+        summary: 'Demo NO-GO unassigned billing migration',
+        status: { name: 'To Do', statusCategory: { key: 'new' } },
+        issuetype: { name: 'Task' },
+        priority: { name: 'High' },
+        assignee: null,
+        reporter: { accountId: 'u-andre', displayName: 'Andre Andrs' },
+        labels: [],
+        description: { content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Migrate billing to the new provider.' }] }] },
+        created: '2026-12-07T00:00:00.000+0700',
+        updated: daysAgo(1),
+        duedate: null,
+        fixVersions: [],
+        subtasks: [],
+        issuelinks: [],
+      },
+    };
+    const r = scoreIssue(normalizeJiraIssue(raw), NOW);
+    assert.equal(r.rawScore, 50);
+    assert.equal(r.score, 49);
+    assert.equal(r.verdict, 'NO-GO');
+    assert.deepEqual(r.reasons, [
+      'No owner — nobody is accountable for shipping this (-25)',
+      'No test plan — no evidence this was verified (-15)',
+      'High priority with no owner — risk is unowned (-10)',
+      'Capped at 49: unowned high-priority item (-1)',
+    ]);
+    assert.equal(r.evaluated, 6);
+    assert.equal(r.applicable, 6);
+    assert.equal(r.confidence, '6 of 6 applicable signals evaluated');
+  });
+});
+
+describe('invariants', () => {
+  it('verdict always equals bandFor(score); score stays in 0-100; rawScore >= score; Done is always 100', () => {
+    const assignees = [null, { accountId: 'a', displayName: 'Andi' }];
+    const priorities = ['Medium', 'High'];
+    const testPlans = [true, false];
+    const blockedBys = [[], [{ key: 'X', open: true }], [{ key: 'X', open: false }]];
+    const updateds = [daysAgo(1), daysAgo(20), daysAgo(40)];
+    const statuses = [
+      { status: 'In Progress', statusCategory: 'indeterminate' },
+      { status: 'To Do', statusCategory: 'new' },
+      { status: 'Done', statusCategory: 'done' },
+    ];
+    for (const assignee of assignees) {
+      for (const priority of priorities) {
+        for (const testPlan of testPlans) {
+          for (const blockedBy of blockedBys) {
+            for (const updated of updateds) {
+              for (const st of statuses) {
+                const r = scoreIssue(
+                  { ...cleanIssue(), assignee, priority, testPlan, blockedBy, updated, ...st },
+                  NOW
+                );
+                assert.equal(r.verdict, bandFor(r.score), JSON.stringify({ assignee, priority, testPlan, blockedBy, updated, st, r }));
+                assert.ok(r.score >= 0 && r.score <= 100);
+                assert.ok(r.rawScore >= r.score);
+                if (st.status === 'Done') assert.equal(r.score, 100);
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('adding a risk never raises the score', () => {
+    const base = cleanIssue();
+    const baseScore = scoreIssue(base, NOW).score;
+    const risks = [
+      { assignee: null },
+      { testPlan: false },
+      { blockedBy: [{ key: 'X', open: true }] },
+      { updated: daysAgo(40) },
+      { assigneeOpenCount: 25 },
+      { subtasks: { total: 5, done: 0 } },
+      { status: 'To Do', statusCategory: 'new' },
+    ];
+    for (const risk of risks) {
+      const one = scoreIssue({ ...base, ...risk }, NOW).score;
+      assert.ok(one <= baseScore, `risk ${JSON.stringify(risk)} raised the score ${baseScore} -> ${one}`);
+      // Stacking a second risk on top never raises it again.
+      for (const risk2 of risks) {
+        const two = scoreIssue({ ...base, ...risk, ...risk2 }, NOW).score;
+        assert.ok(two <= one, `risks ${JSON.stringify(risk)} + ${JSON.stringify(risk2)} raised ${one} -> ${two}`);
+      }
+    }
   });
 });

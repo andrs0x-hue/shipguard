@@ -1,0 +1,117 @@
+// ShipGuard enrichment — the one place that turns a normalized issue into a
+// scored issue. Both the panel resolver and the Rovo actions call
+// enrichAndScore(); the rules for *what* counts as a signal live in
+// scoring.js, this module only *fetches* the facts.
+//
+// Enrichment steps (all best-effort, never throw — a failed source leaves
+// the field undefined, which scoring.js treats as "unknown", and adds a
+// note so the agent says "may be incomplete" instead of inventing an
+// answer):
+//   1. Test plan: regex over the description text (shared TEST_PLAN_RE).
+//   2. Stale dependencies: one batched `key in (...)` JQL over every open
+//      blocker key, reading each blocker's updated date. A blocker unmoved
+//      14+ days is stale. enrichStaleDeps() takes a whole batch so callers
+//      that score many issues make exactly one such call.
+//   3. Confluence link (Epics only): GET /issue/{key}/remotelink, a link
+//      counts when application.type is com.atlassian.confluence (or the
+//      application name is "Confluence").
+//   4. Assignee load: Teamwork Graph assigned-work count, memoized once per
+//      distinct assignee in the caller's cache Map, so a batch of issues
+//      sharing one assignee reads the graph once.
+
+import api, { route } from "@forge/api";
+import { twgAll, Q, userAri } from "./twg.js";
+import { scoreIssue, TEST_PLAN_RE, isDoneStatus } from "./scoring.js";
+
+const STALE_DAYS = 14;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+// Open items assigned to one person, via the Teamwork Graph. `cache` maps
+// accountId -> open count and is shared across a whole action invocation,
+// so the graph is read once per distinct assignee, not once per issue.
+export async function assigneeOpenCount(accountId, cache, notes) {
+  if (cache.has(accountId)) return cache.get(accountId);
+  const r = await twgAll("assignedWork", Q.assignedWork, { userId: userAri(accountId) }, "atlassianUserAssignedJiraWorkItems", 1);
+  let count = null;
+  if (r.ok) {
+    count = r.nodes.filter((n) => !isDoneStatus(n.status?.name, n.status?.statusCategory?.key)).length;
+  } else {
+    notes.push(`assignee workload could not be read: ${r.error}`);
+  }
+  cache.set(accountId, count);
+  return count;
+}
+
+// One batched JQL read of every open blocker key across `issues`, setting
+// staleDependencies on each: [stale keys], [] (blockers exist, all moved
+// recently), or left undefined when the read fails or an issue has no
+// blockers. Call once per batch, before scoring.
+export async function enrichStaleDeps(issues, notes) {
+  const byKey = new Map();
+  for (const issue of issues) {
+    const open = (Array.isArray(issue.blockedBy) ? issue.blockedBy : []).filter((b) => b?.key && b?.open !== false);
+    for (const b of open) byKey.set(b.key, []);
+  }
+  if (byKey.size === 0) return;
+  const keys = [...byKey.keys()];
+  const now = Date.now();
+  try {
+    const jql = `key in (${keys.join(",")})`;
+    const res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=100&fields=updated`);
+    if (!res.ok) {
+      notes.push(`blocker freshness could not be read (${res.status})`);
+      return;
+    }
+    for (const row of (await res.json()).issues || []) {
+      const ageDays = (now - new Date(row.fields?.updated).getTime()) / MS_PER_DAY;
+      if (Number.isFinite(ageDays) && ageDays >= STALE_DAYS) byKey.get(row.key)?.push(row.key);
+    }
+  } catch (e) {
+    notes.push("blocker freshness could not be read");
+    return;
+  }
+  for (const issue of issues) {
+    const open = (Array.isArray(issue.blockedBy) ? issue.blockedBy : []).filter((b) => b?.key && b?.open !== false);
+    if (open.length === 0) continue;
+    issue.staleDependencies = open.filter((b) => (byKey.get(b.key) || []).length > 0).map((b) => b.key);
+  }
+}
+
+// Does this Epic have a linked Confluence decision/design doc? Reads the
+// issue's remote links; a link counts when its application is Confluence.
+async function hasConfluenceLink(key, notes) {
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/issue/${key}/remotelink`);
+    if (!res.ok) {
+      notes.push(`Confluence links for ${key} could not be read (${res.status})`);
+      return undefined;
+    }
+    const links = await res.json();
+    return (Array.isArray(links) ? links : []).some(
+      (l) => /confluence/i.test(l?.application?.type || "") || l?.application?.name === "Confluence"
+    );
+  } catch (e) {
+    notes.push(`Confluence links for ${key} could not be read`);
+    return undefined;
+  }
+}
+
+// Score one normalized issue end to end: enrich (test plan, assignee load,
+// Confluence link for Epics) then score. Assumes enrichStaleDeps() already
+// ran for this issue's batch — if it did not, stale dependencies stay
+// unknown rather than guessed. Never throws.
+export async function enrichAndScore(normalized, { cache = new Map(), notes = [], now = new Date() } = {}) {
+  normalized.testPlan = TEST_PLAN_RE.test(`${normalized.description || ""}`);
+
+  if (normalized.assignee?.accountId) {
+    const count = await assigneeOpenCount(normalized.assignee.accountId, cache, notes);
+    if (typeof count === "number") normalized.assigneeOpenCount = count;
+  }
+
+  if (String(normalized.issueType || "").toLowerCase() === "epic" && normalized.key) {
+    const linked = await hasConfluenceLink(normalized.key, notes);
+    if (linked !== undefined) normalized.linkedConfluence = linked;
+  }
+
+  return scoreIssue(normalized, now);
+}

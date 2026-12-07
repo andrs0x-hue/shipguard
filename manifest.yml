@@ -34,6 +34,7 @@ modules:
       actions:
         - riskiest-issues
         - blocking-issues
+        - release-version
         - team-overload
   action:
     - key: riskiest-issues
@@ -46,13 +47,12 @@ modules:
           title: Project key
           type: string
           required: false
-          description: Jira project key, for example SHIP. Leave empty to score the
-            asker's own open items.
+          description: Jira project key, for example SHIP. Leave empty only when a JQL query is given.
         jql:
           title: JQL
           type: string
           required: false
-          description: A full JQL query. Wins over projectKey when given.
+          description: A full JQL query. Wins over projectKey when given. One of projectKey or jql is required.
         maxResults:
           title: Max results
           type: number
@@ -70,6 +70,17 @@ modules:
           required: false
           description: The Jira work item key, for example SHIP-12. Leave empty to use the
             work item open on screen.
+    - key: release-version
+      name: Release readiness
+      function: releaseVersion
+      actionVerb: GET
+      description: Scores every work item in one fix version and returns the release verdict (weakest open item) with the 5 worst items. Use for "what's blocking this release".
+      inputs:
+        version:
+          title: Fix version name
+          type: string
+          required: false
+          description: The fix version name, for example v2.4.
     - key: team-overload
       name: Team overload
       function: teamOverload
@@ -89,6 +100,8 @@ modules:
       handler: index.riskiestIssues
     - key: blockingIssues
       handler: index.blockingIssues
+    - key: releaseVersion
+      handler: index.releaseVersion
     - key: teamOverload
       handler: index.teamOverload
 resources:

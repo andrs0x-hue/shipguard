@@ -4,11 +4,13 @@
 // The issue key comes from the panel context when available, or from the
 // payload when the frontend passes one explicitly. All reads run as the user
 // (api.asUser()), so the panel only ever shows what that person can see.
+// Enrichment + scoring live in src/enrich.js / src/scoring.js — the same
+// path the Rovo actions use, so the panel and the agent can never disagree.
 
 import Resolver from '@forge/resolver';
 import api, { route } from '@forge/api';
-import { twgAll, Q, userAri } from '../twg.js';
-import { scoreIssue, normalizeJiraIssue } from '../scoring.js';
+import { normalizeJiraIssue } from '../scoring.js';
+import { enrichAndScore, enrichStaleDeps } from '../enrich.js';
 
 const resolver = new Resolver();
 
@@ -24,28 +26,9 @@ resolver.define('getShipScore', async (req) => {
   if (!res.ok) return { error: `Could not read ${key} (${res.status}).` };
 
   const normalized = normalizeJiraIssue(await res.json());
-
-  // Enrich the test-plan signal from the description text.
-  normalized.testPlan = /test plan|how to test|testing notes/i.test(`${normalized.description || ''}`);
-
-  // Enrich the overload signal from the Teamwork Graph (best effort — the
-  // panel still renders if the graph cannot be read).
-  if (normalized.assignee?.accountId) {
-    try {
-      const r = await twgAll('assignedWork', Q.assignedWork, { userId: userAri(normalized.assignee.accountId) }, 'atlassianUserAssignedJiraWorkItems', 1);
-      if (r.ok) {
-        const open = r.nodes.filter((n) => n.status?.name && !/^(done|closed|resolved)$/i.test(n.status.name));
-        normalized.assigneeOpenCount = open.length;
-      } else {
-        notes.push(`assignee workload could not be read: ${r.error}`);
-      }
-    } catch (e) {
-      notes.push('assignee workload could not be read');
-    }
-  }
-
-  const result = scoreIssue(normalized);
-  return { key, summary: normalized.summary, status: normalized.status, ...result, notes };
+  await enrichStaleDeps([normalized], notes);
+  const result = await enrichAndScore(normalized, { notes });
+  return { key, summary: normalized.summary, status: normalized.status, webUrl: normalized.webUrl, ...result, notes };
 });
 
 export const handler = resolver.getDefinitions();

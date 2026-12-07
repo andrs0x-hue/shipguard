@@ -110,7 +110,7 @@ export const Q = {
 
   assignedWork: `query OP($userId: ID!, $first: Int, $after: String) {
     atlassianUserAssignedJiraWorkItems(userId: $userId, first: $first, after: $after) {
-      edges { node { ... on JiraWorkItem { key summary webUrl status { name } } } }
+      edges { node { ... on JiraWorkItem { key summary webUrl status { name statusCategory { key } } } } }
       pageInfo { hasNextPage endCursor }
     }
   }`,

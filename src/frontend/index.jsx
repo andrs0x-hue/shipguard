@@ -8,7 +8,7 @@ import ForgeReconciler, { Text, Heading, Lozenge, Stack, SectionMessage, Spinner
 import { invoke } from '@forge/bridge';
 
 const VERDICT_STYLE = {
-  GO: { appearance: 'success', text: 'GO — safe to ship' },
+  GO: { appearance: 'success', text: 'GO — no ship risks found' },
   CAUTION: { appearance: 'moved', text: 'CAUTION — fix the top reasons first' },
   'NO-GO': { appearance: 'removed', text: 'NO-GO — do not ship yet' },
 };
@@ -47,6 +47,7 @@ const App = () => {
       </Text>
       <Lozenge appearance={style.appearance}>{result.verdict}</Lozenge>
       <Text>{style.text}</Text>
+      {result.confidence && <Text>Confidence: {result.confidence}.</Text>}
 
       {result.reasons && result.reasons.length > 0 && (
         <DynamicTable

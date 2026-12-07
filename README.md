@@ -11,58 +11,69 @@ Forge app for **CODEGEIST 2026** (Atlassian), category **Apps for Software Teams
 
 ShipGuard answers one question for a software team: **is this safe to ship?**
 
-- **Jira issue panel (UI Kit)** — every work item shows a **Ship Score 0–100** with a verdict (GO ≥ 80 / CAUTION 50–79 / NO-GO < 50) and the reasons behind it: no owner, missing test plan, no reviewer, open blockers, stale dependencies, no linked Confluence decision, assignee overload, stale item, no release target, open sub-tasks.
+- **Jira issue panel (UI Kit)** — every work item shows a **Ship Score 0–100** with a verdict (GO ≥ 80 / CAUTION 50–79 / NO-GO < 50) and the reasons behind it: no owner, missing test plan, open blockers, stale dependencies, no linked Confluence decision (Epics), assignee overload, stale item, open sub-tasks. Caps apply to the score: an open blocker caps at 79, an unowned high-priority item at 49, untouched (To Do) work at 79.
 - **Rovo agent "ShipGuard"** — chat in natural language:
-  - *"which issues are riskiest to ship?"* → `riskiest-issues` (scores open items, riskiest first)
+  - *"which issues are riskiest to ship?"* → `riskiest-issues` (scores open items, riskiest first; a project or JQL is required)
   - *"what's blocking SHIP-12?"* → `blocking-issues` (blockers + their scores)
-  - *"who is overloaded?"* → `team-overload` (open-item counts per team member from the Teamwork Graph)
+  - *"what's blocking this release?" / "is v2.4 ready?"* → `release-version` (weakest-link verdict for a fix version)
+  - *"who is overloaded?"* → `team-overload` (open-item counts per team member from the Teamwork Graph; returns no verdict)
 - **No paid LLM, no Forge LLM** — the agent is Rovo itself; the app only supplies data via GET actions. Scoring is deterministic rules, not a model call.
 
 ## Project layout
 
 ```
 shipguard/
-├── manifest.yml            # issuePanel + rovo:agent + 3 actions + 9 scopes
+├── manifest.yml            # issuePanel + rovo:agent + 4 actions + 9 scopes
 ├── package.json            # @forge/api, @forge/react, @forge/resolver, @forge/bridge
 ├── prompts/prompt.md       # Rovo agent prompt (what each action answers)
 ├── src/
-│   ├── index.js            # entry: panel resolver + 3 Rovo action handlers
+│   ├── index.js            # entry: panel resolver + 4 Rovo action handlers
 │   ├── scoring.js          # PURE scoring engine — no Forge imports, unit-tested
+│   ├── enrich.js           # ONE enrichment path (test plan, stale deps, Confluence, load)
 │   ├── twg.js              # Teamwork Graph client (curated GraphQL, 25/page, retries)
-│   ├── actions.js          # riskiestIssues / blockingIssues / teamOverload
+│   ├── actions.js          # riskiestIssues / blockingIssues / releaseVersion / teamOverload
 │   ├── resolvers/index.js  # getShipScore (panel backend)
 │   └── frontend/index.jsx  # UI Kit issue panel
-└── test/scoring.test.js    # 16 tests, plain node:test — no Atlassian needed
+└── test/scoring.test.js    # 27 tests, plain node:test — no Atlassian needed
 ```
 
 ## Scoring rules (src/scoring.js)
 
-Start at 100, deduct per signal:
+Start at 100, deduct per signal. Every signal is tri-state — fired, clear,
+or unknown (data missing) — and the score reports confidence as
+"N of M applicable signals evaluated" (M excludes signals that do not apply
+to this issue, e.g. Confluence on a non-Epic). Caps apply to the score after deductions:
 
 | Signal | Points |
 |---|---|
 | No owner | −25 |
 | High priority + no owner (extra) | −10 |
 | No test plan | −15 |
-| No reviewer / approver | −10 |
 | Blocked by open item | −20 each, capped −30 |
-| Stale dependency (14+ days) | −10 |
-| No linked Confluence decision (Epic/Story/Task) | −8 |
+| Stale dependency (blocker unmoved 14+ days) | −10 |
+| No linked Confluence decision (Epic only) | −8 |
 | Assignee 11–20 open items | −10 |
 | Assignee 21+ open items | −15 |
 | No update in 14+ days | −10 |
 | No update in 30+ days | −15 |
-| No fix version / due date (release-tracked) | −5 |
 | Sub-tasks open | −5 |
 | Sub-tasks exist, none done (3+) | −10 |
-| No comments/activity in 14+ days | −5 |
 
-Done items score 100/GO. Score clamps 0–100. Unknown data is **not** penalised — only explicitly observed absences deduct (e.g. `testPlan: false`, `reviewers: []`, `linkedConfluence: false`).
+| Cap (applies to the score, with a reason line when it bites) | Limit |
+|---|---|
+| Open blocker | 79 |
+| Unowned high-priority item | 49 |
+| Work not started (To Do) | 79 |
+
+Done items score 100/GO. Score clamps 0–100. Unknown data is **not**
+penalised — a signal that cannot be judged is reported as unevaluated
+(e.g. no test-plan text and no description to check), never silently treated
+as safe.
 
 ## Environment (verified 7 Dec 2026)
 
 - Node **v24.22.1**, npm **10.9.4**, Forge CLI **16.1.0** (`npm install -g @forge/cli@latest`)
-- `npm install` OK (522 packages), `npm test` → **16/16 pass**
+- `npm install` OK (522 packages), `npm test` → **27/27 pass**
 - `forge lint` → see "Blocked" below (needs login for full validation)
 
 ## Setup — what still needs Andreas (Atlassian login)
@@ -109,13 +120,15 @@ Done items score 100/GO. Score clamps 0–100. Unknown data is **not** penalised
 ## Demo data plan (for the dev site, before recording)
 
 Create a test project (e.g. `SHIP`) with ~8 issues that show every verdict:
-- 2× GO: owner + test plan + reviewer + fresh, no blockers.
+- 2× GO: owner + test plan + fresh, In Progress, no blockers. (Note: a To Do
+  issue can never score above 79 — the To Do cap — so GO demos must be
+  In Progress.)
 - 3× CAUTION: one missing test plan, one overloaded assignee (give them 12 open items), one stale 20 days.
-- 2× NO-GO: no owner + high priority + 2 blockers; no test plan + no reviewer + blocker.
+- 2× NO-GO: no owner + high priority (caps at 49); no test plan + open blocker + stale 30+ days.
 - 1× Done (shows 100/GO).
-- 1× Epic linked to a Confluence decision page; 1× Story without one.
+- 1× Epic linked to a Confluence decision page; 1× Epic without one (−8).
 - A team of 3–4 people with assigned items, so the Rovo "who is overloaded?" answer is real.
-- Record: panel on a NO-GO issue → Rovo chat "which issues are riskiest to ship?" → "what's blocking SHIP-x?" → "who is overloaded?".
+- Record: panel on a NO-GO issue → Rovo chat "which issues are riskiest to ship?" → "what's blocking SHIP-x?" → "what's blocking this release?" (fix version) → "who is overloaded?".
 
 ## Open risks
 

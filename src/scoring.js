@@ -5,6 +5,23 @@
 //
 // Model: every issue starts at 100. Each risk signal deducts points.
 // Verdict bands: >= 80 GO, 50-79 CAUTION, < 50 NO-GO. Score is clamped 0-100.
+//
+// Table-driven signals: every signal is one row in SIGNALS. Each row's
+// evaluate() returns null (not applicable to this issue) or
+// { state: 'fired' | 'clear' | 'unknown', points, label }. The tri-state is
+// what makes confidence fall out for free: `evaluated` counts the signals
+// that fired or cleared, `applicable` counts every signal that could be
+// judged from the data (evaluated + unknown), and `totalSignals` is the
+// whole table. So "N of M applicable signals evaluated" is exact — an issue
+// with missing data scores from fewer signals and says so, instead of
+// silently pretending the data was there, and a signal that simply does not
+// apply (no blockers, not an Epic) never counts against confidence.
+//
+// Caps apply to the SCORE, not just the verdict: an open blocker caps the
+// score at 79, an unowned high-priority item at 49, and a To Do item at 79.
+// A cap only shows a reason line when it actually lowers the score.
+// scoreIssue() returns rawScore (before caps) alongside score, so callers
+// can sort by rawScore as a tie-break.
 
 export const VERDICTS = {
   GO: 'GO',
@@ -18,29 +35,24 @@ export function bandFor(score) {
   return VERDICTS.NO_GO;
 }
 
-// Deduction table. `points` is the max deduction for that signal; some
-// signals scale (e.g. one open blocker -20, capped at -30 for many).
-export const SIGNALS = {
-  NO_OWNER: { points: 25, label: 'No owner — nobody is accountable for shipping this' },
-  HIGH_PRIORITY_NO_OWNER: { points: 10, label: 'High priority with no owner — risk is unowned' },
-  NO_TEST_PLAN: { points: 15, label: 'No test plan — no evidence this was verified' },
-  NO_REVIEWER: { points: 10, label: 'No reviewer / approver set' },
-  BLOCKED: { points: 20, label: 'Blocked by an open work item', cap: 30 },
-  STALE_DEPENDENCY: { points: 10, label: 'A dependency has not moved in 14+ days' },
-  NO_CONFLUENCE_LINK: { points: 8, label: 'No linked Confluence decision / design doc' },
-  ASSIGNEE_OVERLOAD: { points: 10, label: 'Assignee has 11-20 open items — overloaded' },
-  ASSIGNEE_SEVERE_OVERLOAD: { points: 15, label: 'Assignee has 21+ open items — severely overloaded' },
-  STALE_ISSUE: { points: 10, label: 'No update in 14+ days while still open' },
-  VERY_STALE_ISSUE: { points: 15, label: 'No update in 30+ days while still open' },
-  NO_RELEASE_TARGET: { points: 5, label: 'No fix version / due date on a release-tracked item' },
-  SUBTASKS_OPEN: { points: 5, label: 'Sub-tasks still open' },
-  SUBTASKS_UNTOUCHED: { points: 10, label: 'Sub-tasks exist but none are done yet' },
-  NO_RECENT_ACTIVITY: { points: 5, label: 'No comments or activity in 14+ days' },
-};
+// "Done" is judged by status category first (Jira's own definition — every
+// status belongs to exactly one category, keys new / indeterminate / done),
+// OR the status name when it is a known Done name. The category is what
+// catches custom Done statuses ("Shipped", "Released"); the name covers
+// payloads where the category is absent or stale.
+const DONE_STATUS_NAMES = new Set(['done', 'closed', 'resolved', 'complete', 'completed']);
 
-const DONE_STATUSES = new Set(['done', 'closed', 'resolved', 'complete', 'completed']);
+export function isDoneStatus(statusName, statusCategoryKey) {
+  if (String(statusCategoryKey || '').toLowerCase() === 'done') return true;
+  return DONE_STATUS_NAMES.has(String(statusName || '').toLowerCase());
+}
+
+export function isTodoStatus(statusName, statusCategoryKey) {
+  if (String(statusCategoryKey || '').toLowerCase() === 'new') return true;
+  return String(statusName || '').toLowerCase() === 'to do';
+}
+
 const HIGH_PRIORITIES = new Set(['highest', 'critical', 'high', 'p1', 'blocker']);
-const RELEASE_TRACKED_TYPES = new Set(['epic', 'story', 'task']);
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 function daysSince(isoDate, now) {
@@ -49,165 +61,301 @@ function daysSince(isoDate, now) {
   return Number.isFinite(d) ? d : null;
 }
 
+export const TEST_PLAN_RE = /test plan|test-plan|testplan|how to test|testing notes|qa notes/i;
+
 function hasTestPlan(issue) {
   if (issue.testPlan) return true;
   const text = `${issue.description || ''}\n${(issue.labels || []).join(' ')}`.toLowerCase();
-  if (/(test plan|test-plan|testplan|how to test|testing notes|qa notes)/.test(text)) return true;
-  return false;
+  return TEST_PLAN_RE.test(text);
 }
+
+// A blocker entry is either a key string (legacy: assumed open) or
+// { key, open } as produced by blockersOf().
+function openBlockers(blockedBy) {
+  return (Array.isArray(blockedBy) ? blockedBy : [])
+    .map((b) => (typeof b === 'string' ? { key: b, open: true } : b))
+    .filter((b) => b?.key && b?.open !== false);
+}
+
+// Signal table. `evaluate(issue, now)` returns null when the signal does not
+// apply to this issue, otherwise { state, points, label } where state is
+// 'fired' (deducts), 'clear' (judged, no risk), or 'unknown' (the data
+// needed to judge it is missing — never a penalty, but it lowers
+// confidence).
+export const SIGNALS = [
+  {
+    code: 'NO_OWNER',
+    evaluate: (issue) => {
+      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      return hasOwner
+        ? { state: 'clear', points: 0, label: 'Has an owner' }
+        : { state: 'fired', points: 25, label: 'No owner — nobody is accountable for shipping this' };
+    },
+  },
+  {
+    code: 'HIGH_PRIORITY_NO_OWNER',
+    evaluate: (issue) => {
+      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      if (hasOwner) return null; // only meaningful for unowned items
+      const prio = String(issue.priority || '').toLowerCase();
+      if (!prio) return { state: 'unknown', points: 0, label: 'Priority unknown — cannot judge unowned risk' };
+      return HIGH_PRIORITIES.has(prio)
+        ? { state: 'fired', points: 10, label: 'High priority with no owner — risk is unowned' }
+        : { state: 'clear', points: 0, label: 'Not high priority' };
+    },
+  },
+  {
+    code: 'NO_TEST_PLAN',
+    evaluate: (issue) => {
+      if (issue.testPlan === true) return { state: 'clear', points: 0, label: 'Has a test plan' };
+      if (issue.testPlan === false) return { state: 'fired', points: 15, label: 'No test plan — no evidence this was verified' };
+      // testPlan unknown: the description text can still prove one exists.
+      if (issue.description === undefined) return { state: 'unknown', points: 0, label: 'Test plan unknown — no description to check' };
+      return hasTestPlan(issue)
+        ? { state: 'clear', points: 0, label: 'Has a test plan' }
+        : { state: 'fired', points: 15, label: 'No test plan — no evidence this was verified' };
+    },
+  },
+  {
+    code: 'BLOCKED',
+    evaluate: (issue) => {
+      if (!Array.isArray(issue.blockedBy)) return { state: 'unknown', points: 0, label: 'Blockers unknown — link data missing' };
+      if (issue.blockedBy.length === 0) return { state: 'clear', points: 0, label: 'No blockers' };
+      const open = openBlockers(issue.blockedBy);
+      if (open.length === 0) return { state: 'clear', points: 0, label: 'Blockers are all done' };
+      const points = Math.min(open.length * 20, 30);
+      return {
+        state: 'fired',
+        points,
+        label: `Blocked by ${open.length} open work item${open.length > 1 ? 's' : ''} (${open.map((b) => b.key).join(', ')})`,
+      };
+    },
+  },
+  {
+    code: 'STALE_DEPENDENCY',
+    evaluate: (issue) => {
+      // Only meaningful when blockers exist: [] means "blockers exist and
+      // all moved recently", undefined means the freshness read never ran
+      // or failed. Set by the enricher (one batched JQL over the blocker keys).
+      const hasBlockers = Array.isArray(issue.blockedBy) && issue.blockedBy.length > 0;
+      if (!hasBlockers) return null;
+      if (!Array.isArray(issue.staleDependencies)) return { state: 'unknown', points: 0, label: 'Blocker freshness unknown' };
+      if (issue.staleDependencies.length === 0) return { state: 'clear', points: 0, label: 'Dependencies are moving' };
+      return {
+        state: 'fired',
+        points: 10,
+        label: `Stale dependenc${issue.staleDependencies.length > 1 ? 'ies' : 'y'}: ${issue.staleDependencies.join(', ')} (no movement in 14+ days)`,
+      };
+    },
+  },
+  {
+    code: 'NO_CONFLUENCE_LINK',
+    evaluate: (issue) => {
+      // Epics only, and only when the enricher actually checked the remote
+      // links: undefined means "not checked", never a penalty.
+      if (String(issue.issueType || '').toLowerCase() !== 'epic') return null;
+      if (issue.linkedConfluence === true) return { state: 'clear', points: 0, label: 'Has a linked Confluence decision' };
+      if (issue.linkedConfluence === false) return { state: 'fired', points: 8, label: 'No linked Confluence decision / design doc' };
+      return { state: 'unknown', points: 0, label: 'Confluence links unknown — remote links not read' };
+    },
+  },
+  {
+    code: 'ASSIGNEE_OVERLOAD',
+    evaluate: (issue) => {
+      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      if (!hasOwner) return null; // only meaningful for owned items
+      if (typeof issue.assigneeOpenCount !== 'number') return { state: 'unknown', points: 0, label: 'Assignee workload unknown' };
+      if (issue.assigneeOpenCount > 20) return { state: 'fired', points: 15, label: 'Assignee has 21+ open items — severely overloaded' };
+      if (issue.assigneeOpenCount > 10) return { state: 'fired', points: 10, label: 'Assignee has 11-20 open items — overloaded' };
+      return { state: 'clear', points: 0, label: 'Assignee workload is fine' };
+    },
+  },
+  {
+    code: 'STALE_ISSUE',
+    evaluate: (issue, now) => {
+      const ageDays = daysSince(issue.updated, now);
+      if (ageDays === null) return { state: 'unknown', points: 0, label: 'Last update unknown' };
+      if (ageDays >= 30) return { state: 'fired', points: 15, label: 'No update in 30+ days while still open' };
+      if (ageDays >= 14) return { state: 'fired', points: 10, label: 'No update in 14+ days while still open' };
+      return { state: 'clear', points: 0, label: 'Updated recently' };
+    },
+  },
+  {
+    code: 'SUBTASKS',
+    evaluate: (issue) => {
+      const st = issue.subtasks;
+      if (!st) return { state: 'unknown', points: 0, label: 'Sub-tasks unknown' };
+      if (!(st.total > 0)) return { state: 'clear', points: 0, label: 'No sub-tasks' };
+      if (st.done >= st.total) return { state: 'clear', points: 0, label: 'All sub-tasks done' };
+      if (st.done === 0 && st.total > 2) return { state: 'fired', points: 10, label: 'Sub-tasks exist but none are done yet' };
+      return { state: 'fired', points: 5, label: 'Sub-tasks still open' };
+    },
+  },
+];
+
+// Score caps. Each cap names the worst score an issue with that property can
+// get, however clean the rest of it looks: a blocked item is never GO, an
+// unowned high-priority item is never CAUTION-or-better, and work that has
+// not started is never GO. `applies(issue)` decides, `limit` is the cap.
+const CAPS = [
+  {
+    code: 'CAP_OPEN_BLOCKER',
+    limit: 79,
+    applies: (issue) => openBlockers(issue.blockedBy).length > 0,
+    label: 'Capped at 79: blocked by an open work item',
+  },
+  {
+    code: 'CAP_UNOWNED_HIGH',
+    limit: 49,
+    applies: (issue) => {
+      const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
+      return !hasOwner && HIGH_PRIORITIES.has(String(issue.priority || '').toLowerCase());
+    },
+    label: 'Capped at 49: unowned high-priority item',
+  },
+  {
+    code: 'CAP_TODO',
+    limit: 79,
+    applies: (issue) => isTodoStatus(issue.status, issue.statusCategory),
+    label: 'Capped at 79: work has not started (To Do)',
+  },
+];
 
 /**
  * Score one normalized issue.
- * @param {object} issue Normalized issue — every field optional, missing data
- *   is treated as "signal not observed" EXCEPT the absence signals below
- *   (no owner, no test plan, no reviewer, no Confluence link), which only
- *   fire when the caller explicitly passes the field as null/false/[].
- *   Fields:
+ * @param {object} issue Normalized issue — every field optional. Missing data
+ *   is "unknown" (the signal is not evaluated), EXCEPT the absence signals,
+ *   which only fire when the caller explicitly passes the field as
+ *   null/false/[]. Fields:
  *   { key, status, statusCategory, issueType, priority, assignee,
- *     assigneeOpenCount, testPlan, description, labels, reviewers,
- *     blockedBy[], staleDependencies, linkedConfluence, created, updated,
- *     lastCommentAt, inRelease, fixVersions[], dueDate, subtasks{total,done} }
+ *     assigneeOpenCount, testPlan, description, labels,
+ *     blockedBy[{key,open}], staleDependencies, linkedConfluence, created,
+ *     updated, fixVersions[], dueDate, subtasks{total,done} }
  * @param {Date} [now] Clock override (tests).
- * @returns {{ score:number, verdict:string, reasons:string[], details:object[] }}
+ * @returns {{ score:number, rawScore:number, verdict:string, reasons:string[],
+ *   details:object[], evaluated:number, applicable:number, totalSignals:number,
+ *   confidence:string }}
  */
 export function scoreIssue(issue = {}, now = new Date()) {
-  const reasons = [];
-  const details = [];
-  let score = 100;
-
-  const deduct = (signal, extra) => {
-    const def = SIGNALS[signal];
-    const points = extra?.points ?? def.points;
-    score -= points;
-    const label = extra?.label || def.label;
-    reasons.push(`${label} (-${points})`);
-    details.push({ code: signal, label, points });
-  };
-
-  const statusName = String(issue.status || issue.statusCategory || '').toLowerCase();
-  const isDone = DONE_STATUSES.has(statusName) || String(issue.statusCategory || '').toLowerCase() === 'done';
-
   // Done items ship by definition — nothing to gate.
-  if (isDone) {
-    return { score: 100, verdict: VERDICTS.GO, reasons: ['Already Done — nothing blocking shipment'], details: [] };
+  if (isDoneStatus(issue.status, issue.statusCategory)) {
+    return {
+      score: 100,
+      rawScore: 100,
+      verdict: VERDICTS.GO,
+      reasons: ['Already Done — nothing blocking shipment'],
+      details: [],
+      evaluated: 0,
+      applicable: 0,
+      totalSignals: SIGNALS.length,
+      confidence: 'Done — no signals needed',
+    };
   }
 
-  // 1. Ownership
-  const hasOwner = Boolean(issue.assignee && (issue.assignee.accountId || issue.assignee.displayName));
-  if (!hasOwner) {
-    deduct('NO_OWNER');
-    const prio = String(issue.priority || '').toLowerCase();
-    if (HIGH_PRIORITIES.has(prio)) deduct('HIGH_PRIORITY_NO_OWNER');
-  }
+  const details = [];
+  let rawScore = 100;
 
-  // 2. Test plan
-  if (issue.testPlan === null || issue.testPlan === false || (issue.testPlan === undefined && issue.description !== undefined && !hasTestPlan(issue))) {
-    deduct('NO_TEST_PLAN');
-  }
-
-  // 3. Reviewer / approver
-  if (Array.isArray(issue.reviewers) && issue.reviewers.length === 0) {
-    deduct('NO_REVIEWER');
-  }
-
-  // 4. Blockers — each open blocker -20, capped at -30 total.
-  const blockers = Array.isArray(issue.blockedBy) ? issue.blockedBy : [];
-  if (blockers.length > 0) {
-    const openBlockers = blockers.filter((b) => typeof b === 'string' || b?.open !== false);
-    if (openBlockers.length > 0) {
-      const points = Math.min(openBlockers.length * SIGNALS.BLOCKED.points, SIGNALS.BLOCKED.cap);
-      deduct('BLOCKED', {
-        points,
-        label: `Blocked by ${openBlockers.length} open work item${openBlockers.length > 1 ? 's' : ''} (${openBlockers.map((b) => (typeof b === 'string' ? b : b.key)).join(', ')})`,
-      });
+  for (const signal of SIGNALS) {
+    const result = signal.evaluate(issue, now);
+    if (!result) continue; // not applicable — never counted
+    if (result.state === 'fired') {
+      rawScore -= result.points;
+      details.push({ code: signal.code, label: result.label, points: result.points, state: 'fired' });
+    } else if (result.state === 'clear') {
+      details.push({ code: signal.code, label: result.label, points: 0, state: 'clear' });
+    } else {
+      details.push({ code: signal.code, label: result.label, points: 0, state: 'unknown' });
     }
   }
 
-  // 5. Stale dependencies
-  if (Array.isArray(issue.staleDependencies) && issue.staleDependencies.length > 0) {
-    deduct('STALE_DEPENDENCY', {
-      label: `Stale dependenc${issue.staleDependencies.length > 1 ? 'ies' : 'y'}: ${issue.staleDependencies.join(', ')} (no movement in 14+ days)`,
-    });
-  }
+  rawScore = Math.max(0, Math.min(100, rawScore));
 
-  // 6. Confluence decision link (Epic / Story / Task only)
-  const type = String(issue.issueType || '').toLowerCase();
-  if (RELEASE_TRACKED_TYPES.has(type) && issue.linkedConfluence === false) {
-    deduct('NO_CONFLUENCE_LINK');
+  // Caps apply to the score. A cap only earns a reason line when it actually
+  // lowers the score.
+  let score = rawScore;
+  const capDetails = [];
+  for (const cap of CAPS) {
+    if (cap.applies(issue) && score > cap.limit) {
+      capDetails.push({ code: cap.code, label: cap.label, points: score - cap.limit, state: 'capped' });
+      score = cap.limit;
+    }
   }
-
-  // 7. Assignee overload (open items assigned to the same person)
-  if (hasOwner && typeof issue.assigneeOpenCount === 'number') {
-    if (issue.assigneeOpenCount > 20) deduct('ASSIGNEE_SEVERE_OVERLOAD');
-    else if (issue.assigneeOpenCount > 10) deduct('ASSIGNEE_OVERLOAD');
-  }
-
-  // 8. Staleness — no update while still open
-  const ageDays = daysSince(issue.updated, now);
-  if (ageDays !== null) {
-    if (ageDays > 30) deduct('VERY_STALE_ISSUE');
-    else if (ageDays > 14) deduct('STALE_ISSUE');
-  }
-
-  // 9. Release target (only when the issue is tracked for a release)
-  if (issue.inRelease === true) {
-    const hasTarget = (Array.isArray(issue.fixVersions) && issue.fixVersions.length > 0) || Boolean(issue.dueDate);
-    if (!hasTarget) deduct('NO_RELEASE_TARGET');
-  }
-
-  // 10. Sub-tasks
-  if (issue.subtasks && issue.subtasks.total > 0) {
-    if (issue.subtasks.done === 0 && issue.subtasks.total > 2) deduct('SUBTASKS_UNTOUCHED');
-    else if (issue.subtasks.done < issue.subtasks.total) deduct('SUBTASKS_OPEN');
-  }
-
-  // 11. Quiet thread — no comments/activity in 14+ days
-  const lastActivity = daysSince(issue.lastCommentAt || issue.updated, now);
-  if (lastActivity !== null && lastActivity > 14 && issue.lastCommentAt) {
-    deduct('NO_RECENT_ACTIVITY');
-  }
-
   score = Math.max(0, Math.min(100, score));
-  return { score, verdict: bandFor(score), reasons, details };
+
+  // Reasons: fired signals + applied caps, most expensive first.
+  const reasonEntries = [...details.filter((d) => d.state === 'fired'), ...capDetails].sort((a, b) => b.points - a.points);
+  const reasons = reasonEntries.map((d) => `${d.label} (-${d.points})`);
+
+  const evaluated = details.filter((d) => d.state === 'fired' || d.state === 'clear').length;
+  const applicable = details.length; // evaluated + unknown; not-applicable signals never enter details
+  const totalSignals = SIGNALS.length;
+  return {
+    score,
+    rawScore,
+    verdict: bandFor(score),
+    reasons,
+    details: [...details, ...capDetails],
+    evaluated,
+    applicable,
+    totalSignals,
+    confidence: `${evaluated} of ${applicable} applicable signals evaluated`,
+  };
 }
 
 /**
- * Map a raw Jira REST issue (GET /rest/api/3/issue/{key}) to the normalized
- * shape scoreIssue() expects. Pure function — no network calls.
- * `blockedBy` / `staleDependencies` / `assigneeOpenCount` / `linkedConfluence`
- * are enriched by the caller (resolver / actions) and left undefined here
- * when the raw payload cannot prove them.
+ * One "is blocked by" link list -> [{ key, open }]. `open` is false only
+ * when the blocking issue's status category is Done (or its status name is a
+ * known Done name when no category is present); a blocker whose status we
+ * cannot see is conservatively treated as open.
+ */
+export function blockersOf(links) {
+  return (Array.isArray(links) ? links : [])
+    .filter((l) => l?.type?.name?.toLowerCase() === 'blocks' && l.inwardIssue?.key)
+    .map((l) => {
+      const st = l.inwardIssue?.fields?.status || {};
+      return { key: l.inwardIssue.key, open: !isDoneStatus(st.name, st.statusCategory?.key) };
+    });
+}
+
+// Browse URL for a work item, derived from the REST `self` link of any issue
+// payload (https://<site>/rest/api/3/issue/<id> -> https://<site>/browse/<key>).
+export function browseUrl(issueJson) {
+  const self = issueJson?.self || '';
+  const m = self.match(/^(https?:\/\/[^/]+)\/rest\/api\/\d+\/issue\//);
+  if (m && issueJson?.key) return `${m[1]}/browse/${issueJson.key}`;
+  return null;
+}
+
+/**
+ * Map a raw Jira REST issue (GET /rest/api/3/issue/{key}, or one row of
+ * GET /rest/api/3/search/jql) to the normalized shape scoreIssue() expects.
+ * Pure function — no network calls.
+ * `staleDependencies` / `assigneeOpenCount` / `linkedConfluence` are
+ * enriched by the caller (see enrich.js) and left undefined here when the
+ * raw payload cannot prove them.
  */
 export function normalizeJiraIssue(jiraIssue) {
   const f = jiraIssue?.fields || {};
   const links = Array.isArray(f.issuelinks) ? f.issuelinks : [];
 
-  // Jira link type "blocks" / "is blocked by": outward = this issue blocks the
-  // other; inward "is blocked by" = the other blocks this issue.
-  const blockedBy = links
-    .filter((l) => l?.type?.name?.toLowerCase() === 'blocks' && l.inwardIssue)
-    .map((l) => l.inwardIssue.key)
-    .filter(Boolean);
-
-  const linkedConfluence = links.some((l) => {
-    const outward = l?.outwardIssue;
-    return outward && /confluence/i.test(outward?.fields?.issuetype?.name || '');
-  });
-
   const subtasks = Array.isArray(f.subtasks)
-    ? { total: f.subtasks.length, done: f.subtasks.filter((s) => DONE_STATUSES.has(String(s?.fields?.status?.name || '').toLowerCase())).length }
+    ? {
+      total: f.subtasks.length,
+      done: f.subtasks.filter((s) => isDoneStatus(s?.fields?.status?.name, s?.fields?.status?.statusCategory?.key)).length,
+    }
     : { total: 0, done: 0 };
 
   return {
     key: jiraIssue?.key || null,
     summary: f.summary || null,
+    webUrl: browseUrl(jiraIssue),
     status: f.status?.name || null,
     statusCategory: f.status?.statusCategory?.key || null,
     issueType: f.issuetype?.name || null,
     priority: f.priority?.name || null,
     assignee: f.assignee ? { accountId: f.assignee.accountId, displayName: f.assignee.displayName } : null,
     reporter: f.reporter ? { accountId: f.reporter.accountId, displayName: f.reporter.displayName } : null,
-    // Undefined = "unknown, don't penalize": the resolver fills these in.
+    // Undefined = "unknown, don't penalize": the enricher fills these in.
     testPlan: undefined,
     description: f.description?.content
       ? f.description.content.flatMap((b) => (b.content || []).map((c) => c.text || '')).join('\n')
@@ -215,13 +363,11 @@ export function normalizeJiraIssue(jiraIssue) {
         ? f.description
         : undefined,
     labels: Array.isArray(f.labels) ? f.labels : [],
-    reviewers: undefined,
-    blockedBy,
+    blockedBy: blockersOf(links),
     staleDependencies: undefined,
-    linkedConfluence: linkedConfluence || undefined,
+    linkedConfluence: undefined,
     created: f.created || null,
     updated: f.updated || null,
-    lastCommentAt: undefined,
     inRelease: Array.isArray(f.fixVersions) && f.fixVersions.length > 0 ? true : undefined,
     fixVersions: Array.isArray(f.fixVersions) ? f.fixVersions.map((v) => v.name) : [],
     dueDate: f.duedate || null,
