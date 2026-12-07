@@ -12,6 +12,7 @@ Forge app for **CODEGEIST 2026** (Atlassian), category **Apps for Software Teams
 ShipGuard answers one question for a software team: **is this safe to ship?**
 
 - **Jira issue panel (UI Kit)** — every work item shows a **Ship Score 0–100** with a verdict (GO ≥ 80 / CAUTION 50–79 / NO-GO < 50) and the reasons behind it: no owner, missing test plan, open blockers, stale dependencies, no linked Confluence decision (Epics), assignee overload, stale item, open sub-tasks. Caps apply to the score: an open blocker caps at 79, an unowned high-priority item at 49, untouched (To Do) work at 79.
+- **Issue-context badge (`jira:issueContext`)** — the same score as a live lozenge next to the "ShipGuard" label on the right side of the issue view (e.g. "79 CAUTION"), so the verdict is visible without opening "View app actions". Expanding the panel shows the full panel detail.
 - **Rovo agent "ShipGuard"** — chat in natural language:
   - *"which issues are riskiest to ship?"* → `riskiest-issues` (scores open items, riskiest first; a project or JQL is required)
   - *"what's blocking SHIP-12?"* → `blocking-issues` (blockers + their scores)
@@ -23,18 +24,20 @@ ShipGuard answers one question for a software team: **is this safe to ship?**
 
 ```
 shipguard/
-├── manifest.yml            # issuePanel + rovo:agent + 4 actions + 9 scopes
+├── manifest.yml            # issuePanel + issueContext + rovo:agent + 4 actions + 9 scopes
 ├── package.json            # @forge/api, @forge/react, @forge/resolver, @forge/bridge
 ├── prompts/prompt.md       # Rovo agent prompt (what each action answers)
 ├── src/
-│   ├── index.js            # entry: panel resolver + 4 Rovo action handlers
+│   ├── index.js            # entry: panel resolver + 4 Rovo action handlers + issueContextStatus
 │   ├── scoring.js          # PURE scoring engine — no Forge imports, unit-tested
 │   ├── enrich.js           # ONE enrichment path (test plan, stale deps, Confluence, load)
 │   ├── twg.js              # Teamwork Graph client (curated GraphQL, 25/page, retries)
+│   ├── site.js             # site baseUrl via serverInfo (no extra scope); webUrl builder
 │   ├── actions.js          # riskiestIssues / blockingIssues / releaseVersion / teamOverload
+│   ├── issueContext.js     # dynamicProperties handler: live Ship Score lozenge
 │   ├── resolvers/index.js  # getShipScore (panel backend)
 │   └── frontend/index.jsx  # UI Kit issue panel
-└── test/scoring.test.js    # 27 tests, plain node:test — no Atlassian needed
+└── test/                   # 65 tests, plain node:test — no Atlassian needed
 ```
 
 ## Scoring rules (src/scoring.js)

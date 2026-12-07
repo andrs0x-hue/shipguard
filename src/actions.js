@@ -31,8 +31,9 @@
 
 import api, { route } from "@forge/api";
 import { twgAll, Q, userAri, assignedWorkOpen } from "./twg.js";
-import { normalizeJiraIssue, isDoneStatus } from "./scoring.js";
+import { normalizeJiraIssue, isDoneStatus, isClosedNotShipped } from "./scoring.js";
 import { enrichAndScore, enrichStaleDeps } from "./enrich.js";
+import { resolveWebUrl } from "./site.js";
 
 const log = (event, data) => console.log(JSON.stringify({ shipguard: event, ...data }));
 
@@ -128,7 +129,9 @@ async function searchFull(jql, limit, notes) {
   return { issues, truncated: Boolean(nextPageToken), error: null };
 }
 
-// Score a batch of raw Jira issues: normalize, one batched stale-dependency
+// Score a batch of raw Jira issues: normalize, resolve every webUrl from
+// the site base URL (serverInfo — never from the payload `self`, which
+// /search/jql rows do not reliably carry), one batched stale-dependency
 // read for the whole batch, then enrich + score each (assignee load memoized
 // in the shared cache) with a pool of SCORE_POOL workers. Stops starting new
 // work at `deadline` and returns what it has, with a note — partial results
@@ -136,6 +139,9 @@ async function searchFull(jql, limit, notes) {
 // (score, then rawScore as tie-break).
 async function scoreBatch(rawIssues, notes, { deadline = 0 } = {}) {
   const normalized = rawIssues.map((r) => normalizeJiraIssue(r));
+  for (let i = 0; i < normalized.length; i++) {
+    await resolveWebUrl(normalized[i], rawIssues[i]?.self);
+  }
   await enrichStaleDeps(normalized, notes);
   const cache = new Map();
   const scored = new Array(normalized.length);
@@ -158,6 +164,10 @@ async function scoreBatch(rawIssues, notes, { deadline = 0 } = {}) {
   const rows = scored.filter(Boolean);
   rows.sort((a, b) => a.score - b.score || a.rawScore - b.rawScore);
   if (partial) notes.push(`scored ${rows.length} of ${normalized.length} items before the time budget ran out; results are partial`);
+  // Loud failure: a row without webUrl renders as a bare key, which Rovo
+  // shows as an "Unsupported content" pill — never ship that silently.
+  const missingUrl = rows.filter((r) => !r.webUrl).length;
+  if (missingUrl > 0) notes.push(`${missingUrl} of ${rows.length} rows have no webUrl; links may not render`);
   return { rows, partial };
 }
 
@@ -188,9 +198,13 @@ export async function riskiestIssues(payload) {
   const maxResults = Math.min(Math.max(parseInt(payload?.maxResults, 10) || 10, 1), 25);
 
   // The project on screen, when Rovo supplies it — logged once so a later
-  // debugging round can confirm what the context actually carries.
+  // debugging round can confirm what the context actually carries. The
+  // issueKey is logged too: it is the context field that decides whether
+  // the "leave empty to use the work item open on screen" promise in the
+  // manifest is true (check it from inside an issue view).
   const ctxKey = String(payload?.context?.jira?.projectKey || "").trim().toUpperCase();
-  log("riskiest-context", { contextProjectKey: ctxKey || null, hasJiraContext: Boolean(payload?.context?.jira) });
+  const ctxIssueKey = String(payload?.context?.jira?.issueKey || "").trim().toUpperCase();
+  log("riskiest-context", { contextProjectKey: ctxKey || null, contextIssueKey: ctxIssueKey || null, hasJiraContext: Boolean(payload?.context?.jira) });
 
   const { key: projectKey, error: keyError } = validProjectKey(payload?.projectKey || ctxKey);
   if (keyError) return { error: keyError };
@@ -200,13 +214,13 @@ export async function riskiestIssues(payload) {
   if (!jql) return { error: "Which project should I score? Give me a project key such as SHIP, or a JQL query." };
   const scope = projectKey ? `project ${projectKey}` : "your JQL query";
 
-  const { issues, truncated, error } = await searchFull(jql, 25, notes);
-  if (error) return { error };
-  if (truncated) notes.push(`at least ${issues.length} items match; only the first ${issues.length} were scored`);
+  const main = await searchFull(jql, 25, notes);
+  if (main.error) return { error: main.error };
 
   // Unowned prefilter: the first query is priority-ordered, so unowned Low
   // items fall past the page limit. Score them too.
   let unownedIncluded = 0;
+  let unownedTruncated = false;
   let unownedJql = null;
   if (projectKey) {
     unownedJql = `project = ${projectKey} AND assignee is EMPTY AND statusCategory != Done ORDER BY updated ASC`;
@@ -214,10 +228,11 @@ export async function riskiestIssues(payload) {
     const stripped = customJql.replace(/\s+ORDER\s+BY\s+.*$/i, "").trim();
     if (stripped) unownedJql = `(${stripped}) AND assignee is EMPTY ORDER BY updated ASC`;
   }
-  const byKey = new Map(issues.map((i) => [i.key, i]));
+  const byKey = new Map(main.issues.map((i) => [i.key, i]));
   if (unownedJql) {
     const unowned = await searchFull(unownedJql, 25, notes);
     if (!unowned.error) {
+      unownedTruncated = unowned.truncated;
       for (const i of unowned.issues) {
         if (!byKey.has(i.key)) {
           byKey.set(i.key, i);
@@ -229,16 +244,29 @@ export async function riskiestIssues(payload) {
     }
   }
 
-  const { rows: scored } = await scoreBatch([...byKey.values()], notes, { deadline });
+  const { rows: scored, partial } = await scoreBatch([...byKey.values()], notes, { deadline });
   const riskiest = scored.slice(0, maxResults).map(toRow);
   const nogoCount = scored.filter((r) => r.verdict === "NO-GO").length;
 
+  // Truncation is computed AFTER the unowned merge, and it lives in the
+  // headline, not only in notes — the agent drops notes and copies
+  // headlines. The unowned query's truncated flag is checked too: more
+  // than 25 unowned items used to be silently cut.
+  const mainCount = main.issues.length;
+  const truncated = main.truncated || unownedTruncated;
+  if (truncated) {
+    notes.push(`at least ${mainCount} match by priority; scored ${scored.length} (${mainCount} by priority plus ${unownedIncluded} unowned)${unownedTruncated ? "; unowned items were cut off at 25, more may exist" : ""}`);
+  }
+  const truncationClause = truncated
+    ? ` Partial scan: at least ${mainCount} match by priority; scored ${scored.length} (${mainCount} by priority plus ${unownedIncluded} unowned).`
+    : "";
+
   const headline = scored.length === 0
     ? `No matching work items found in ${scope}. Nothing was scored. Scores cover only work items you can see.`
-    : `Riskiest in ${scope}: ${scored[0].key} ${scored[0].score}/100 ${scored[0].verdict} is the weakest visible link; ${nogoCount} of ${scored.length} scored items are NO-GO. Scores cover only work items you can see.`;
+    : `Riskiest in ${scope}: ${scored[0].key} ${scored[0].score}/100 ${scored[0].verdict} is the weakest visible link; ${nogoCount} of ${scored.length} scored items are NO-GO.${truncationClause} Scores cover only work items you can see.`;
 
-  log("riskiest-issues", { ms: Date.now() - t0, searched: byKey.size, scored: scored.length, withUrl: scored.filter((r) => r.webUrl).length, unownedIncluded, notes: notes.length });
-  return { headline, riskiest, searchedCount: byKey.size, unownedIncluded, notes };
+  log("riskiest-issues", { ms: Date.now() - t0, searched: byKey.size, scored: scored.length, withUrl: scored.filter((r) => r.webUrl).length, unownedIncluded, truncated, partial, notes: notes.length });
+  return { headline, riskiest, searchedCount: byKey.size, unownedIncluded, truncated, partial, notes };
 }
 
 // Action 2: what's blocking one issue?
@@ -251,6 +279,11 @@ export async function blockingIssues(payload) {
   const t0 = Date.now();
   const deadline = t0 + TIME_BUDGET_MS;
   const notes = [];
+  // Log the context issueKey: this is the check for whether Rovo supplies
+  // the work item open on screen (run this from inside an issue view). If
+  // it is absent, the manifest/prompt promise "leave empty to use the work
+  // item open on screen" is false and must be removed.
+  log("blocking-context", { contextIssueKey: String(payload?.context?.jira?.issueKey || "").trim().toUpperCase() || null, hasJiraContext: Boolean(payload?.context?.jira) });
   const key = String(payload?.issueKey || payload?.context?.jira?.issueKey || "").trim().toUpperCase();
   if (!key) return { error: "Which work item? Give me a key such as SHIP-12." };
 
@@ -260,6 +293,8 @@ export async function blockingIssues(payload) {
   const raw = await res.json();
 
   const self = normalizeJiraIssue(raw);
+  await resolveWebUrl(self, raw.self);
+  if (!self.webUrl) notes.push(`${key} has no webUrl; its link may not render`);
   await enrichStaleDeps([self], notes);
   const selfResult = await enrichAndScore(self, { notes });
 
@@ -281,12 +316,19 @@ export async function blockingIssues(payload) {
     }
   }
 
+  // The headline is based on openKeys (blockers the issue declares), not
+  // on blockers (the ones the asker can see): saying "no linked blockers"
+  // when a blocker exists but is invisible would be a falsehood.
+  const hiddenCount = openKeys.length - blockers.length;
   const worst = blockers.length > 0 ? blockers[0] : null;
+  const blockedClause = openKeys.length === 0
+    ? "with no linked blockers"
+    : `blocked by ${openKeys.length} open item${openKeys.length > 1 ? "s" : ""}${hiddenCount > 0 ? ` (${hiddenCount} not visible to you)` : ""} linked via a 'blocks' link`;
   const headline = worst
-    ? `${key} is ${selfResult.score}/100 ${selfResult.verdict}, blocked by ${blockers.length} open item${blockers.length > 1 ? "s" : ""} linked via a 'blocks' link. Weakest visible link: ${worst.key} ${worst.score}/100. Scores cover only work items you can see.`
-    : `${key} is ${selfResult.score}/100 ${selfResult.verdict} with no linked blockers. Scores cover only work items you can see.`;
+    ? `${key} is ${selfResult.score}/100 ${selfResult.verdict}, ${blockedClause}. Weakest visible link: ${worst.key} ${worst.score}/100. Scores cover only work items you can see.`
+    : `${key} is ${selfResult.score}/100 ${selfResult.verdict} ${blockedClause}. Scores cover only work items you can see.`;
 
-  log("blocking-issues", { ms: Date.now() - t0, key, blockers: blockers.length, notes: notes.length });
+  log("blocking-issues", { ms: Date.now() - t0, key, blockers: blockers.length, hidden: hiddenCount, withUrl: blockers.filter((b) => b.webUrl).length + (self.webUrl ? 1 : 0), notes: notes.length });
   return {
     headline,
     key,
@@ -308,10 +350,9 @@ export async function blockingIssues(payload) {
 // Weakest-link rule: a release is as ready as its worst OPEN item — one
 // open NO-GO item makes the release NO-GO, however many items are Done.
 // Done items count as GO (they score 100 by definition) but are reported
-// separately from open GO items; items closed as Won't Do or Duplicate are
-// neither Done nor open — they closed without shipping.
-const NOT_SHIPPED_RESOLUTIONS = new Set(["won't do", "duplicate"]);
-
+// separately from open GO items; items closed as Won't Do, Duplicate,
+// Won't Fix, Cannot Reproduce, Declined or Rejected are neither Done nor
+// open — they closed without shipping.
 export async function releaseVersion(payload) {
   const t0 = Date.now();
   const deadline = t0 + TIME_BUDGET_MS;
@@ -331,9 +372,9 @@ export async function releaseVersion(payload) {
   if (issues.length === 0) return { error: `No work items found with fix version "${version}". Check the version name.` };
   if (truncated) notes.push(`at least ${issues.length} items are in ${version}; only the first ${issues.length} were scored`);
 
-  const { rows: scored } = await scoreBatch(issues, notes, { deadline });
+  const { rows: scored, partial } = await scoreBatch(issues, notes, { deadline });
   const isDoneRow = (r) => isDoneStatus(r.status, r.statusCategory);
-  const isShippedDone = (r) => isDoneRow(r) && !NOT_SHIPPED_RESOLUTIONS.has(String(r.resolution || "").toLowerCase());
+  const isShippedDone = (r) => isDoneRow(r) && !isClosedNotShipped(r.resolution);
   const done = scored.filter(isShippedDone).length;
   const closedNotShipped = scored.filter((r) => isDoneRow(r) && !isShippedDone(r)).length;
   const open = scored.filter((r) => !isDoneRow(r));
@@ -343,15 +384,26 @@ export async function releaseVersion(payload) {
   const nogoCount = scored.filter((r) => r.verdict === "NO-GO").length;
   // Weakest link over OPEN items only: Done items never drag a release down.
   const worstOpen = open.length > 0 ? open[0] : null;
-  const verdict = !worstOpen ? "GO" : worstOpen.verdict;
+  let verdict = !worstOpen ? "GO" : worstOpen.verdict;
+  // A weakest-link verdict is only valid on a complete scan: when the
+  // search was truncated or the time budget cut scoring short, an unscored
+  // NO-GO can sit outside the sample — so the verdict is Provisional, and
+  // never GO on a partial scan.
+  const provisional = truncated || partial;
+  if (provisional && verdict === "GO") verdict = "CAUTION";
+  const provisionalPrefix = provisional
+    ? truncated
+      ? `Provisional (scored ${scored.length} of at least ${issues.length}): `
+      : `Provisional (scored ${scored.length} of ${issues.length}): `
+    : "";
   const worst5 = open.slice(0, 5).map(toRow);
 
   const shippedClause = `${done} Done item${done === 1 ? "" : "s"} shipped${closedNotShipped ? `; ${closedNotShipped} closed without shipping` : ""}`;
   const headline = worstOpen
-    ? `Release ${version} is ${verdict} — weakest visible link: ${worstOpen.key} ${worstOpen.score}/100. ${openGoCount} of ${open.length} open items are GO; ${shippedClause}. Counts cover only work items you can see.`
-    : `Release ${version} is GO — no open items. ${shippedClause}. Counts cover only work items you can see.`;
+    ? `${provisionalPrefix}Release ${version} is ${verdict} — weakest visible link: ${worstOpen.key} ${worstOpen.score}/100. ${openGoCount} of ${open.length} open items are GO; ${shippedClause}. Counts cover only work items you can see.`
+    : `${provisionalPrefix}Release ${version} is ${verdict} — no open items. ${shippedClause}. Counts cover only work items you can see.`;
 
-  log("release-version", { ms: Date.now() - t0, version, total: issues.length, verdict, notes: notes.length });
+  log("release-version", { ms: Date.now() - t0, version, total: issues.length, verdict, provisional, withUrl: scored.filter((r) => r.webUrl).length, notes: notes.length });
   return {
     headline,
     release: version,
@@ -364,6 +416,7 @@ export async function releaseVersion(payload) {
     cautionCount,
     nogoCount,
     verdict,
+    provisional,
     worst5,
     searchedCount: issues.length,
     notes,
@@ -398,9 +451,26 @@ export async function teamOverload(payload) {
   if (!membersRes.complete) notes.push("member list may be incomplete");
 
   const rows = [];
+  let failedReads = 0;
   for (const m of membersRes.nodes) {
-    const { count, open, lowerBound } = await assignedTo(m.accountId, notes, 4);
+    const { count, open, lowerBound, error } = await assignedTo(m.accountId, notes, 4);
     const name = m.name || (await personName(m.accountId));
+    if (error) {
+      // A failed read is NOT zero open items — that is the empty-plus-
+      // errors trap. The member is listed with openCount null and
+      // unreadable, and the headline says how many could not be read.
+      failedReads += 1;
+      rows.push({
+        name,
+        openCount: null,
+        overloaded: false,
+        severelyOverloaded: false,
+        lowerBound: false,
+        unreadable: true,
+        openItems: [],
+      });
+      continue;
+    }
     rows.push({
       name,
       openCount: count,
@@ -410,15 +480,20 @@ export async function teamOverload(payload) {
       openItems: open.map((w) => ({ key: w.key, summary: w.summary, status: w.status?.name || null, webUrl: w.webUrl, link: mdLink(w.key, w.webUrl) })),
     });
   }
-  rows.sort((a, b) => b.openCount - a.openCount);
+  // Unreadable members sort last (null counts as -1), never as zero-load.
+  rows.sort((a, b) => (b.openCount ?? -1) - (a.openCount ?? -1));
 
   const overloaded = rows.filter((r) => r.overloaded);
+  // No per-member names or account IDs in logs (PRIVACY.md: no personal
+  // data retention) — maxOpen and failedReads instead.
+  const maxOpen = rows.reduce((m, r) => (typeof r.openCount === "number" ? Math.max(m, r.openCount) : m), null);
+  const checkedClause = `(${rows.length} members checked${failedReads > 0 ? `; ${failedReads} could not be read` : ""})`;
   const headline = overloaded.length === 0
-    ? `${team.name}: nobody is above 10 open items (${rows.length} members checked). Counts include only work items you can see.`
+    ? `${team.name}: nobody is above 10 open items ${checkedClause}. Counts include only work items you can see.`
     : overloaded.length === 1
-      ? `${team.name}: ${overloaded[0].name} is overloaded with ${overloaded[0].openCount} open items (${rows.length} members checked). Counts include only work items you can see.`
-      : `${team.name}: ${overloaded.map((r) => `${r.name} (${r.openCount})`).join(", ")} are overloaded (${rows.length} members checked). Counts include only work items you can see.`;
+      ? `${team.name}: ${overloaded[0].name} is overloaded with ${overloaded[0].openCount} open items ${checkedClause}. Counts include only work items you can see.`
+      : `${team.name}: ${overloaded.map((r) => `${r.name} (${r.openCount})`).join(", ")} are overloaded ${checkedClause}. Counts include only work items you can see.`;
 
-  log("team-overload", { ms: Date.now() - t0, team: team.name, members: rows.length, overloaded: overloaded.length, notes: notes.length });
+  log("team-overload", { ms: Date.now() - t0, team: team.name, members: rows.length, overloaded: overloaded.length, maxOpen, failedReads, notes: notes.length });
   return { headline, team: team.name, members: rows, notes };
 }

@@ -23,6 +23,30 @@ modules:
       render: native
       title: ShipGuard
       icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  # Round 4: the issue glance (jira:issueGlance) is deprecated; its
+  # replacement is jira:issueContext — a collapsible panel on the right side
+  # of the issue view with a label and a status lozenge next to it. The
+  # static status below is the default ("ShipGuard"); the
+  # dynamicProperties handler scores the issue live and replaces it with
+  # the Ship Score lozenge ("79 CAUTION"), so the verdict is visible
+  # without opening "View app actions". Expanding the panel renders the
+  # same UI Kit frontend as the issue panel.
+  jira:issueContext:
+    - key: shipguard-issue-context
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: ShipGuard
+      description: Ship Score and go/no-go verdict for this work item.
+      label: ShipGuard
+      status:
+        type: lozenge
+        value:
+          label: ShipGuard
+          type: default
+      dynamicProperties:
+        function: issueContextStatus
   rovo:agent:
     - key: shipguard-agent
       name: ShipGuard
@@ -111,6 +135,8 @@ modules:
       handler: index.releaseVersion
     - key: teamOverload
       handler: index.teamOverload
+    - key: issueContextStatus
+      handler: index.issueContextStatus
 resources:
   - key: main
     path: src/frontend/index.jsx

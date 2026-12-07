@@ -60,6 +60,18 @@ export function isTodoStatus(statusName, statusCategoryKey) {
   return String(statusName || '').toLowerCase() === 'to do';
 }
 
+// Resolutions that close an item without shipping it. Normalized before
+// matching: curly apostrophes (' / ') become straight ones and the match
+// is case-insensitive, so "Won't Fix" counts however the payload spells
+// it. Used by the release done count — these items are neither Done nor
+// open.
+const NOT_SHIPPED_RESOLUTIONS = new Set(["won't do", 'duplicate', "won't fix", 'cannot reproduce', 'declined', 'rejected']);
+
+export function isClosedNotShipped(resolution) {
+  const r = String(resolution || '').toLowerCase().replace(/[‘’]/g, "'");
+  return NOT_SHIPPED_RESOLUTIONS.has(r);
+}
+
 const HIGH_PRIORITIES = new Set(['highest', 'critical', 'high', 'p1', 'blocker']);
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 

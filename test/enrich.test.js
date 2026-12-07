@@ -8,8 +8,11 @@ const NOW = new Date('2026-12-07T10:00:00+07:00');
 const daysAgo = (n) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000).toISOString();
 
 // Fake Jira REST answers, keyed by what the URL asks for. Blocker B-1 was
-// updated 20 days ago (stale), B-2 yesterday (fresh). The Epic E-1 has two
-// child stories, one Done. The Epic has no Confluence remote link.
+// updated 20 days ago (stale), B-2 yesterday (fresh). The stale-deps read
+// pages: page 1 returns B-1 with a nextPageToken, page 2 returns B-2.
+// A blocker the search never returns (e.g. B-9) is exercised by the
+// unknown-blocker test below. The Epic E-1 has two child stories, one
+// Done. The Epic has no Confluence remote link.
 const fakeRequestJira = async (url) => {
   const u = String(url);
   if (u.includes('parent = ')) {
@@ -24,13 +27,19 @@ const fakeRequestJira = async (url) => {
     };
   }
   if (u.includes('key in (')) {
+    if (u.includes('nextPageToken=')) {
+      return {
+        ok: true,
+        json: async () => ({
+          issues: [{ key: 'B-2', fields: { updated: daysAgo(1) } }],
+        }),
+      };
+    }
     return {
       ok: true,
       json: async () => ({
-        issues: [
-          { key: 'B-1', fields: { updated: daysAgo(20) } },
-          { key: 'B-2', fields: { updated: daysAgo(1) } },
-        ],
+        issues: [{ key: 'B-1', fields: { updated: daysAgo(20) } }],
+        nextPageToken: 'tok-1',
       }),
     };
   }
@@ -42,9 +51,12 @@ const fakeRequestJira = async (url) => {
 
 // Fake Teamwork Graph: the assignee has 12 open items and 2 Done ones.
 // statusCategory is present on every node, as the real query requests it.
-const fakeRequestTeamworkGraph = async () => ({
-  status: 200,
-  json: async () => ({
+let twgCalls = 0;
+const fakeRequestTeamworkGraph = async () => {
+  twgCalls += 1;
+  return {
+    status: 200,
+    json: async () => ({
     data: {
       atlassianUserAssignedJiraWorkItems: {
         edges: [
@@ -59,7 +71,8 @@ const fakeRequestTeamworkGraph = async () => ({
       },
     },
   }),
-});
+  };
+};
 
 const fakeApi = {
   asUser: () => ({ requestJira: fakeRequestJira, requestTeamworkGraph: fakeRequestTeamworkGraph }),
@@ -91,6 +104,23 @@ describe('enrichStaleDeps', () => {
     assert.equal(issues[0].staleDependencies, undefined);
   });
 
+  it('a blocker the search never returns stays unknown, never fresh', async () => {
+    const notes = [];
+    // B-9 is never in the fake search response (invisible to the asker,
+    // or cut off by paging): it must not read as "moved recently".
+    const issues = [{ key: 'A-1', blockedBy: [{ key: 'B-9', open: true }] }];
+    await enrichStaleDeps(issues, notes);
+    assert.equal(issues[0].staleDependencies, undefined);
+    assert.deepEqual(notes, []);
+  });
+
+  it('a returned stale blocker plus an unreturned one stays unknown', async () => {
+    const notes = [];
+    const issues = [{ key: 'A-1', blockedBy: [{ key: 'B-1', open: true }, { key: 'B-9', open: true }] }];
+    await enrichStaleDeps(issues, notes);
+    assert.equal(issues[0].staleDependencies, undefined);
+  });
+
   it('scores stale blockers through the STALE_DEPENDENCY signal', async () => {
     const notes = [];
     const issue = {
@@ -111,13 +141,29 @@ describe('assigneeOpenCount', () => {
     const notes = [];
     const cache = new Map();
     assert.equal(await assigneeOpenCount('u-1', cache, notes), 12);
-    assert.equal(cache.get('u-1'), 12);
+    // The cache holds the promise, not the value (round 4: cache the
+    // promise so concurrent callers share one in-flight read).
+    assert.equal(await cache.get('u-1'), 12);
     assert.deepEqual(notes, []);
   });
 
   it('memoizes: a second call for the same assignee reads nothing', async () => {
     const cache = new Map([['u-1', 12]]);
     assert.equal(await assigneeOpenCount('u-1', cache, []), 12);
+  });
+
+  it('concurrent calls for one assignee read the graph once (promise memo)', async () => {
+    const notes = [];
+    const cache = new Map();
+    const before = twgCalls;
+    const [a, b] = await Promise.all([
+      assigneeOpenCount('u-race', cache, notes),
+      assigneeOpenCount('u-race', cache, notes),
+    ]);
+    assert.equal(a, 12);
+    assert.equal(b, 12);
+    assert.equal(twgCalls - before, 1);
+    assert.deepEqual(notes, []);
   });
 });
 

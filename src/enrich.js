@@ -38,45 +38,65 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 // precise-looking number.
 export async function assigneeOpenCount(accountId, cache, notes) {
   if (cache.has(accountId)) return cache.get(accountId);
-  const r = await assignedWorkOpen(accountId, { maxPages: 4, stopAbove: 20 });
-  let count = null;
-  if (r.error) {
-    notes.push(`assignee workload could not be read: ${r.error}`);
-  } else if (!r.lowerBound || r.count > 20) {
-    count = r.count;
-  } else {
+  // Cache the PROMISE, not the value: scoreBatch runs 5 workers, and
+  // caching after the read would fire one graph read per worker for the
+  // same assignee (round 4 simulated 6 reads for 2 assignees). Every
+  // concurrent caller awaits the same in-flight read, so the notes below
+  // are also pushed exactly once.
+  const p = (async () => {
+    const r = await assignedWorkOpen(accountId, { maxPages: 4, stopAbove: 20 });
+    if (r.error) {
+      notes.push(`assignee workload could not be read: ${r.error}`);
+      return null;
+    }
+    if (!r.lowerBound || r.count > 20) return r.count;
     // Paging stopped early with more pages left: the true count is at least
     // this, but the band is not decided — report unknown, not a guess.
     notes.push(`assignee workload for ${accountId} may be incomplete (at least ${r.count} open items); treating as unknown`);
-  }
-  cache.set(accountId, count);
-  return count;
+    return null;
+  })();
+  cache.set(accountId, p);
+  return p;
 }
 
 // One batched JQL read of every open blocker key across `issues`, setting
 // staleDependencies on each: [stale keys], [] (blockers exist, all moved
 // recently), or left undefined when the read fails or an issue has no
-// blockers. Call once per batch, before scoring.
+// blockers. Call once per batch, before scoring. The read pages with
+// nextPageToken until every key is answered — a blocker the search never
+// returns is UNKNOWN (staleDependencies stays undefined), never fresh:
+// it may be invisible to the asker or cut off by paging, and reading it as
+// "moved recently" would be a fail-open.
 export async function enrichStaleDeps(issues, notes) {
-  const byKey = new Map();
+  const stale = new Map();
   for (const issue of issues) {
     const open = (Array.isArray(issue.blockedBy) ? issue.blockedBy : []).filter((b) => b?.key && b?.open !== false);
-    for (const b of open) byKey.set(b.key, []);
+    for (const b of open) stale.set(b.key, false);
   }
-  if (byKey.size === 0) return;
-  const keys = [...byKey.keys()];
+  if (stale.size === 0) return;
+  const keys = [...stale.keys()];
   const now = Date.now();
+  const returned = new Set();
   try {
     const jql = `key in (${keys.join(",")})`;
-    const res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=100&fields=updated`);
-    if (!res.ok) {
-      notes.push(`blocker freshness could not be read (${res.status})`);
-      return;
-    }
-    for (const row of (await res.json()).issues || []) {
-      const ageDays = (now - new Date(row.fields?.updated).getTime()) / MS_PER_DAY;
-      if (Number.isFinite(ageDays) && ageDays >= STALE_DAYS) byKey.get(row.key)?.push(row.key);
-    }
+    let nextPageToken = null;
+    do {
+      const url = nextPageToken
+        ? route`/rest/api/3/search/jql?jql=${jql}&maxResults=100&fields=updated&nextPageToken=${nextPageToken}`
+        : route`/rest/api/3/search/jql?jql=${jql}&maxResults=100&fields=updated`;
+      const res = await api.asUser().requestJira(url);
+      if (!res.ok) {
+        notes.push(`blocker freshness could not be read (${res.status})`);
+        return;
+      }
+      const json = await res.json();
+      for (const row of json.issues || []) {
+        returned.add(row.key);
+        const ageDays = (now - new Date(row.fields?.updated).getTime()) / MS_PER_DAY;
+        if (Number.isFinite(ageDays) && ageDays >= STALE_DAYS) stale.set(row.key, true);
+      }
+      nextPageToken = json.nextPageToken || null;
+    } while (nextPageToken);
   } catch (e) {
     notes.push("blocker freshness could not be read");
     return;
@@ -84,7 +104,8 @@ export async function enrichStaleDeps(issues, notes) {
   for (const issue of issues) {
     const open = (Array.isArray(issue.blockedBy) ? issue.blockedBy : []).filter((b) => b?.key && b?.open !== false);
     if (open.length === 0) continue;
-    issue.staleDependencies = open.filter((b) => (byKey.get(b.key) || []).length > 0).map((b) => b.key);
+    if (open.some((b) => !returned.has(b.key))) continue; // unknown, never fresh
+    issue.staleDependencies = open.filter((b) => stale.get(b.key)).map((b) => b.key);
   }
 }
 

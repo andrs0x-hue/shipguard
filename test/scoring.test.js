@@ -2,7 +2,7 @@
 // Run: npm test   (or: node --test test/)
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { scoreIssue, normalizeJiraIssue, bandFor, blockersOf } from '../src/scoring.js';
+import { scoreIssue, normalizeJiraIssue, bandFor, blockersOf, isClosedNotShipped } from '../src/scoring.js';
 
 const NOW = new Date('2026-12-07T10:00:00+07:00');
 const daysAgo = (n) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000).toISOString();
@@ -541,6 +541,26 @@ describe('policy invariants (semantic, not circular)', () => {
       if (c.statusCategory === 'done') continue;
       const sum = r.details.filter((d) => d.state === 'fired' || d.state === 'capped').reduce((a, d) => a + d.points, 0);
       assert.equal(r.score, Math.max(0, 100 - sum), JSON.stringify(c));
+    }
+  });
+});
+
+describe('isClosedNotShipped', () => {
+  it('recognizes every closed-without-shipping resolution', () => {
+    for (const r of ["Won't Do", 'Duplicate', "Won't Fix", 'Cannot Reproduce', 'Declined', 'Rejected']) {
+      assert.equal(isClosedNotShipped(r), true, r);
+    }
+  });
+
+  it('normalizes curly apostrophes and case', () => {
+    assert.equal(isClosedNotShipped('Won\u2019t Fix'), true);
+    assert.equal(isClosedNotShipped('CANNOT REPRODUCE'), true);
+    assert.equal(isClosedNotShipped('duplicate'), true);
+  });
+
+  it('does not match shipped or empty resolutions', () => {
+    for (const r of ['Done', 'Fixed', 'Released', '', null, undefined]) {
+      assert.equal(isClosedNotShipped(r), false, String(r));
     }
   });
 });

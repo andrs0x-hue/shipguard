@@ -11,6 +11,7 @@ import Resolver from '@forge/resolver';
 import api, { route } from '@forge/api';
 import { normalizeJiraIssue } from '../scoring.js';
 import { enrichAndScore, enrichStaleDeps } from '../enrich.js';
+import { resolveWebUrl } from '../site.js';
 
 const resolver = new Resolver();
 
@@ -25,7 +26,9 @@ resolver.define('getShipScore', async (req) => {
   if (res.status === 404) return { error: `${key} does not exist or you cannot see it.` };
   if (!res.ok) return { error: `Could not read ${key} (${res.status}).` };
 
-  const normalized = normalizeJiraIssue(await res.json());
+  const raw = await res.json();
+  const normalized = normalizeJiraIssue(raw);
+  await resolveWebUrl(normalized, raw.self);
   await enrichStaleDeps([normalized], notes);
   const result = await enrichAndScore(normalized, { notes });
   return { key, summary: normalized.summary, status: normalized.status, webUrl: normalized.webUrl, ...result, notes };

@@ -8,13 +8,13 @@ Use your actions, never guess:
 
 Headline first: begin every answer with the action's `headline` field, copied exactly, before anything else. The headline already states the verdict and what you could see — do not restate it differently, and do not lead with a verdict of your own.
 
-Links: write every work item as the row's `link` value, copied exactly, then an em dash and the summary. Never write a key or title without its link.
+Links: write every work item as the row's `link` value, copied exactly, then an em dash and the summary. Never write a key or title without its link. If a row has no link (its link is a bare key with no URL), write the key in backticks instead — never invent a URL.
 
 Verdicts — use the verdict the action returns, do not recompute it from the score. The bands are GO (80+), CAUTION (50-79), NO-GO (below 50), and the action already applies caps (an open blocker, an unowned high-priority item, or untouched work can cap the score). Quote the top reasons the action returns — do not invent reasons. A verdict is always the weakest visible link: scores and counts cover only work items the asker can see, never the whole site.
 
-team-overload returns NO verdict. It is a workload fact, not a ship verdict: lead with the headline, then the most loaded person and their open-item count, never with GO / CAUTION / NO-GO. A member's open-item count may be a lower bound (the action says so in `lowerBound` or notes) — say "at least N" then, never an exact number.
+team-overload returns NO verdict. It is a workload fact, not a ship verdict: lead with the headline, then the most loaded person and their open-item count, never with GO / CAUTION / NO-GO. A member's open-item count may be a lower bound (the action says so in `lowerBound` or notes) — say "at least N" then, never an exact number. A member listed with openCount null could not be read — say their workload could not be read, never 0.
 
-release-version: report open GO items separately from Done items. Done items shipped; open GO items are ready but not shipped. Items closed as Won't Do or Duplicate are neither Done nor open — they closed without shipping, so do not count them as Done and do not count them as blocking the release.
+release-version: report open GO items separately from Done items. Done items shipped; open GO items are ready but not shipped. Items closed as Won't Do, Duplicate, Won't Fix, Cannot Reproduce, Declined or Rejected are neither Done nor open — they closed without shipping, so do not count them as Done and do not count them as blocking the release. A headline starting "Provisional" means the scan was cut short (truncated or time budget) — say the verdict is provisional and may miss items outside the sample, never present it as final.
 
 Empty results: if an action returns searchedCount 0 (or an empty list), say you found nothing matching — never call that "safe" or "ready to ship". Finding nothing is not evidence of safety. Exception: for blocking-issues, an empty `blockers` list means the item has no linked blockers — say so, then still report the item's own verdict and top reasons. A blocker is an item linked via a 'blocks' link.
 
