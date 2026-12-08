@@ -39,8 +39,13 @@ export const userAri = (accountId) => `ari:cloud:identity::user/${accountId}`;
 export const workItemAri = (cloudId, issueId) => `ari:cloud:jira:${cloudId}:issue/${issueId}`;
 
 // One GraphQL call as the user, with up to 3 retries on transient errors.
-// Answers { ok, data, error, ms } and never throws.
-export async function twg(opName, query, variables) {
+// Answers { ok, data, error, ms } and never throws. `opts.deadline` is
+// an epoch-ms budget (round 7): past it, a transient failure is reported
+// instead of retried — the first attempt always runs, only retries are
+// skipped, so a degraded answer now beats a perfect answer after the
+// agent gave up (the live 19.6s suggest-owner call was five sequential
+// candidate reads at 2-4s of retries each).
+export async function twg(opName, query, variables, opts = {}) {
   const operationName = `${OP_PREFIX}${opName}`;
   const text = query.replace("query OP", `query ${operationName}`);
   const t0 = Date.now();
@@ -67,6 +72,9 @@ export async function twg(opName, query, variables) {
     if (!firstError && json?.data) return { ok: true, data: json.data, ms: Date.now() - t0 };
 
     if (attempt < 3 && TRANSIENT.test(`${firstError} ${status}`)) {
+      if (opts.deadline && Date.now() > opts.deadline) {
+        return { ok: false, error: firstError || "no-data", data: json?.data || null, ms: Date.now() - t0 };
+      }
       await sleep(Math.min(1200, 200 * 2 ** attempt) + Math.floor(Math.random() * 250));
       continue;
     }
@@ -77,13 +85,14 @@ export async function twg(opName, query, variables) {
 
 // Reads a curated connection page by page. `field` is the root field name in
 // the query. Answers { ok, nodes, complete, error }. complete=false means we
-// stopped early (maxPages) or a page failed.
-export async function twgAll(opName, query, variables, field, maxPages = 4) {
+// stopped early (maxPages) or a page failed. `opts` (e.g. { deadline }) is
+// passed through to twg().
+export async function twgAll(opName, query, variables, field, maxPages = 4, opts = {}) {
   const nodes = [];
   let after = null;
 
   for (let page = 0; page < maxPages; page++) {
-    const r = await twg(opName, query, { ...variables, first: PAGE_SIZE, after });
+    const r = await twg(opName, query, { ...variables, first: PAGE_SIZE, after }, opts);
     if (!r.ok) return { ok: nodes.length > 0, nodes, complete: false, error: r.error };
 
     const conn = r.data?.[field];
@@ -108,7 +117,7 @@ export async function twgAll(opName, query, variables, field, maxPages = 4) {
 // `complete` is false when a page failed or maxPages ran out with more
 // pages left. Callers must surface lowerBound in their notes, never present
 // the count as exact when it is not.
-export async function assignedWorkOpen(accountId, { maxPages = 4, stopAbove = 20, sampleSize = 5 } = {}) {
+export async function assignedWorkOpen(accountId, { maxPages = 4, stopAbove = 20, sampleSize = 5, deadline } = {}) {
   let count = 0;
   let lowerBound = false;
   let complete = true;
@@ -117,7 +126,7 @@ export async function assignedWorkOpen(accountId, { maxPages = 4, stopAbove = 20
   let after = null;
 
   for (let page = 0; page < maxPages; page++) {
-    const r = await twg("assignedWork", Q.assignedWork, { userId: userAri(accountId), first: PAGE_SIZE, after });
+    const r = await twg("assignedWork", Q.assignedWork, { userId: userAri(accountId), first: PAGE_SIZE, after }, { deadline });
     if (!r.ok) {
       complete = false;
       error = r.error;

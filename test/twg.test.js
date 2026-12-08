@@ -47,4 +47,25 @@ describe('twg transient retries (Dec 8)', () => {
     assert.equal(r.ok, false);
     assert.equal(calls, 1);
   });
+
+  it('a past deadline skips retries: one attempt, then the failure', async () => {
+    // Round 7: past ~15s, a transient failure is reported instead of
+    // retried — the first attempt always runs, only retries are cut.
+    calls = 0;
+    failWith = PERMISSION_DELAY;
+    failTimes = 5;
+    const r = await twg('ping', QUERY, {}, { deadline: Date.now() - 1 });
+    assert.equal(r.ok, false);
+    assert.equal(calls, 1);
+  });
+
+  it('a future deadline still retries a transient error', async () => {
+    calls = 0;
+    failWith = PERMISSION_DELAY;
+    failTimes = 1;
+    const r = await twg('ping', QUERY, {}, { deadline: Date.now() + 60_000 });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.data, { ping: true });
+    assert.equal(calls, 2);
+  });
 });

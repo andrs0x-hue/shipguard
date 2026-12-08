@@ -29,6 +29,17 @@ import { resolveWebUrl } from "./site.js";
 
 const log = (event, data) => console.log(JSON.stringify({ shipguard: event, ...data }));
 
+// Push a user-facing note only if the same text is not already there.
+// Notes are shared across a whole action invocation (one array flows
+// through scoreBatch, scoreRaw and the action itself), and several paths
+// push the same constant — the live 19.6s suggest-owner call emitted 9
+// notes for 5 identical failed reads. Identical strings carry no extra
+// information, so duplicates are dropped at the push site, in this module
+// and in actions.js (which imports this helper).
+export function pushNote(notes, text) {
+  if (!notes.includes(text)) notes.push(text);
+}
+
 const STALE_DAYS = 14;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -62,13 +73,13 @@ async function loadAssigneeOpenCount(accountId, cache, notes) {
       // PRIVACY.md) is what a later debugging round reads to tell a
       // failed read from a genuinely unloaded assignee.
       log("assignee-read-failed", { error: r.error });
-      notes.push(ASSIGNEE_READ_FAILED_NOTE);
+      pushNote(notes, ASSIGNEE_READ_FAILED_NOTE);
       return { count: null, failed: true };
     }
     if (!r.lowerBound || r.count > 20) return { count: r.count, failed: false };
     // Paging stopped early with more pages left: the true count is at least
     // this, but the band is not decided — report unknown, not a guess.
-    notes.push(`assignee workload for ${accountId} may be incomplete (at least ${r.count} open items); treating as unknown`);
+    pushNote(notes, `assignee workload for ${accountId} may be incomplete (at least ${r.count} open items); treating as unknown`);
     return { count: null, failed: false };
   })();
   cache.set(accountId, p);
@@ -114,7 +125,7 @@ export async function enrichStaleDeps(issues, notes) {
         : route`/rest/api/3/search/jql?jql=${jql}&maxResults=100&fields=updated`;
       const res = await api.asUser().requestJira(url);
       if (!res.ok) {
-        notes.push(`blocker freshness could not be read (${res.status})`);
+        pushNote(notes, `blocker freshness could not be read (${res.status})`);
         return;
       }
       const json = await res.json();
@@ -126,7 +137,7 @@ export async function enrichStaleDeps(issues, notes) {
       nextPageToken = json.nextPageToken || null;
     } while (nextPageToken);
   } catch (e) {
-    notes.push("blocker freshness could not be read");
+    pushNote(notes, "blocker freshness could not be read");
     return;
   }
   for (const issue of issues) {
@@ -143,7 +154,7 @@ async function hasConfluenceLink(key, notes) {
   try {
     const res = await api.asUser().requestJira(route`/rest/api/3/issue/${key}/remotelink`);
     if (!res.ok) {
-      notes.push(`Confluence links for ${key} could not be read (${res.status})`);
+      pushNote(notes, `Confluence links for ${key} could not be read (${res.status})`);
       return undefined;
     }
     const links = await res.json();
@@ -151,7 +162,7 @@ async function hasConfluenceLink(key, notes) {
       (l) => /confluence/i.test(l?.application?.type || "") || l?.application?.name === "Confluence"
     );
   } catch (e) {
-    notes.push(`Confluence links for ${key} could not be read`);
+    pushNote(notes, `Confluence links for ${key} could not be read`);
     return undefined;
   }
 }
@@ -165,7 +176,7 @@ async function epicChildCounts(key, notes) {
   try {
     const res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${`parent = ${key}`}&maxResults=100&fields=status`);
     if (!res.ok) {
-      notes.push(`child stories for Epic ${key} could not be read (${res.status})`);
+      pushNote(notes, `child stories for Epic ${key} could not be read (${res.status})`);
       return null;
     }
     const rows = (await res.json()).issues || [];
@@ -174,7 +185,7 @@ async function epicChildCounts(key, notes) {
       done: rows.filter((r) => isDoneStatus(r?.fields?.status?.name, r?.fields?.status?.statusCategory?.key)).length,
     };
   } catch (e) {
-    notes.push(`child stories for Epic ${key} could not be read`);
+    pushNote(notes, `child stories for Epic ${key} could not be read`);
     return null;
   }
 }

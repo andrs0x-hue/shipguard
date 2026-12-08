@@ -44,6 +44,20 @@ let twgNoMembers = false;
 // Atlassian user.
 let twgBulkOverrides = {};
 let twgBulkFails = false;
+// /myself fixture: how GET /rest/api/3/myself answers — 'ok' (the
+// default), 'forbidden' (403), 'throws' (network error), or 'empty'
+// (200 with no accountId). The asker fallback must survive all four.
+let twgMyselfMode = 'ok';
+// Per-team rosters: twgMembersByTeam overrides the default twgMembers
+// roster for one team id (the fall-through tests need different teams
+// to have different members). twgMembersFailTeams makes the teamMembers
+// read error for those team ids (no fall-through on read errors).
+let twgMembersByTeam = new Map();
+let twgMembersFailTeams = new Set();
+// Partial team lists: when set, the first userTeams page says there is
+// a second page, and the second page errors — twgAll then returns
+// ok:true with complete:false, and the caller must note it.
+let twgTeamsPageFails = false;
 // Zero-count corroboration fixture: accountIds whose Jira check returns an
 // open item (the graph's 0 was wrong), and a global failure flag.
 let twgCorroborationContradicts = new Set();
@@ -110,13 +124,24 @@ const fakeRequestJira = async (url) => {
   }
   if (u.includes('/myself')) {
     // The current user, for the suggest-owner asker fallback when Rovo
-    // supplies no accountId in the payload context.
+    // supplies no accountId in the payload context. The failure modes
+    // are fixtures: the fallback must degrade to "no team", never throw.
+    if (twgMyselfMode === 'forbidden') return { ok: false, status: 403, json: async () => ({}) };
+    if (twgMyselfMode === 'throws') throw new Error('network down');
+    if (twgMyselfMode === 'empty') return { ok: true, json: async () => ({}) };
     return { ok: true, json: async () => ({ accountId: 'asker-1', displayName: 'Asker' }) };
   }
   if (u.includes('/user/bulk')) {
     // GET /rest/api/3/user/bulk?accountId=... — the bot/inactive filter.
+    // The real endpoint returns a PageBeanUser ({ values, isLast,
+    // maxResults, startAt, total }), not a bare array — and the page
+    // size here is capped at 10 below the requested maxResults, so the
+    // code must page with startAt to see the whole roster.
     if (twgBulkFails) return { ok: false, status: 500, json: async () => ({}) };
-    const ids = new URL(u, 'https://x').searchParams.getAll('accountId');
+    const params = new URL(u, 'https://x').searchParams;
+    const ids = params.getAll('accountId');
+    const startAt = parseInt(params.get('startAt') || '0', 10) || 0;
+    const maxResults = parseInt(params.get('maxResults') || '100', 10) || 100;
     const users = [];
     for (const id of ids) {
       const over = twgBulkOverrides[id];
@@ -124,7 +149,9 @@ const fakeRequestJira = async (url) => {
       const name = twgMembers.find((m) => m.accountId === id)?.name || id;
       users.push({ accountId: id, displayName: name, accountType: over?.accountType || 'atlassian', active: over?.active ?? true });
     }
-    return { ok: true, json: async () => users };
+    const pageSize = Math.min(maxResults, 10);
+    const values = users.slice(startAt, startAt + pageSize);
+    return { ok: true, json: async () => ({ values, isLast: startAt + values.length >= users.length, maxResults, startAt, total: users.length }) };
   }
   if (u.includes('/issue/MOBL-1')) {
     return { ok: true, json: async () => blockingSelfIssue() };
@@ -212,6 +239,11 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
   // The queried user is an identity ARI; the accountId is its last segment.
   const acct = String(variables?.userId || '').split('/').pop();
   if (t.includes('atlassianUserInTeams')) {
+    if (twgTeamsPageFails && variables?.after) {
+      // The second page errors: twgAll returns ok:true with
+      // complete:false and the teams from page one.
+      return { status: 200, json: async () => ({ errors: [{ message: 'boom', extensions: { classification: 'ERROR' } }] }) };
+    }
     if (twgNoTeams || twgNoTeamsFor.has(acct)) {
       return {
         status: 200,
@@ -246,19 +278,25 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
         data: {
           atlassianUserInTeams: {
             edges: (twgTeamsByUser.get(acct) || twgTeams).map((t) => ({ node: { id: t.id, displayName: t.name } })),
-            pageInfo: { hasNextPage: false, endCursor: null },
+            // With the partial-pages fixture on, the first page claims
+            // a second page exists (which errors above).
+            pageInfo: twgTeamsPageFails ? { hasNextPage: true, endCursor: 'cur-1' } : { hasNextPage: false, endCursor: null },
           },
         },
       }),
     };
   }
   if (t.includes('atlassianTeamMembers')) {
+    if (twgMembersFailTeams.has(variables?.teamAri)) {
+      return { status: 200, json: async () => ({ errors: [{ message: 'boom', extensions: { classification: 'ERROR' } }] }) };
+    }
+    const roster = twgMembersByTeam.get(variables?.teamAri) || twgMembers;
     return {
       status: 200,
       json: async () => ({
         data: {
           atlassianTeamMembers: {
-            edges: twgNoMembers ? [] : twgMembers.map((m) => ({ node: { accountId: m.accountId, name: m.name } })),
+            edges: twgNoMembers ? [] : roster.map((m) => ({ node: { accountId: m.accountId, name: m.name } })),
             pageInfo: { hasNextPage: false, endCursor: null },
           },
         },
@@ -414,6 +452,34 @@ describe('teamOverload failed reads (round 4, item 2b)', () => {  it('a failed r
       assert.match(r.error, /members of Team Pulse could not be read \(the team came back empty\)/);
     } finally {
       twgNoMembers = false;
+    }
+  });
+
+  it('the circuit breaker stops the member reads after two consecutive failures', async () => {
+    // Round 7: during an outage every further read fails the same way,
+    // so after two consecutive failures the loop stops and says how
+    // many members were not checked. Ana and Bo fail in a row, so Cy
+    // and Di are never read — the headline counts only the two checked.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-3', name: 'Cy' },
+      { accountId: 'm-4', name: 'Di' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 3, 'm-3': 8, 'm-4': 15 };
+    twgFailUsers = new Set(['m-1', 'm-2']);
+    try {
+      const r = await teamOverload({ context: { accountId: 'asker-1' } });
+      assert.match(r.headline, /nobody is above 10 open items \(2 members checked; 2 could not be read\)/);
+      assert.equal(r.members.length, 2);
+      assert.match(r.notes.join(' '), /stopped reading workloads after repeated failures \(2 members not checked\)/);
+    } finally {
+      twgFailUsers = new Set();
+      twgMembers = [
+        { accountId: 'm-1', name: 'Ana' },
+        { accountId: 'm-2', name: 'Bo' },
+      ];
+      twgCounts = { 'm-1': 12, 'm-2': 12 };
     }
   });
 
@@ -828,6 +894,10 @@ describe('suggestOwner (Dec 8)', () => {
       const r = await ask('MOBL-70');
       assert.equal(r.suggestion.name, 'Bo');
       assert.match(r.notes.join(' '), /member types could not be verified/);
+      // Round 7: the agent drops notes, so the verification failure
+      // must be in the headline too — otherwise a bot can be suggested
+      // in a degraded run without the answer saying so.
+      assert.match(r.headline, /could not verify these are active people/);
     } finally {
       twgBulkFails = false;
       resetMembers();
@@ -895,6 +965,9 @@ describe('suggestOwner (Dec 8)', () => {
       assert.equal(r.incomplete, true);
       assert.match(r.notes.join(' '), /Bo's workload could not be corroborated against Jira/);
       assert.match(r.headline, /\(some signals could not be read\)/);
+      // Round 7: same as the bulk failure — the verification gap must
+      // be in the headline, not only in the notes the agent drops.
+      assert.match(r.headline, /could not verify the workload against Jira/);
     } finally {
       twgCorroborationFails = false;
       resetMembers();
@@ -977,6 +1050,311 @@ describe('suggestOwner (Dec 8)', () => {
       assert.match(r.headline, /on Team A \(the reporter's team, 1 of 2 teams; 4 members checked\)/);
     } finally {
       twgTeamsByUser = new Map();
+      resetMembers();
+    }
+  });
+
+  it('all member reads fail: no suggestion, never a suggestion over no load data', async () => {
+    // Round 7 possible fail-open: the live Dec 8 call logged
+    // suggested:true with failedReads:5. A suggestion built with all
+    // workload reads failed means "lowest current load" over no load
+    // data at all. Candidates with openCount null can never be picked,
+    // and an all-null roster yields suggested:false. (The circuit
+    // breaker fires first here — two consecutive failures stop the
+    // rest — so the guard itself is proven by the mixed-read test
+    // below, which keeps null rows next to readable ones.)
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-3', name: 'Cy' },
+      { accountId: 'm-4', name: 'Di' },
+      { accountId: 'm-5', name: 'Eve' },
+    ];
+    twgCounts = { 'm-1': 3, 'm-2': 0, 'm-3': 8, 'm-4': 15, 'm-5': 1 };
+    twgAssignedWorkFails = true;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /Every member's workload on Team Pulse could not be read, so no owner can be suggested\./);
+      assert.match(r.notes.join(' '), /stopped reading workloads after repeated failures/);
+      for (const c of r.candidates) assert.equal(c.unreadable, true);
+    } finally {
+      twgAssignedWorkFails = false;
+      resetMembers();
+    }
+  });
+
+  it('a failed read never outranks a readable member, and non-consecutive failures do not trip the breaker', async () => {
+    // Round 7 fail-open guard, isolated from the breaker: Ana and Cy
+    // fail (non-consecutive, so no trip), Bo and Di read fine. The
+    // null-count rows must never be picked, and the suggestion must
+    // come from the readable members.
+    fourMembers();
+    twgFailUsers = new Set(['m-1', 'm-3']);
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion.openCount, 3);
+      assert.equal(r.incomplete, true);
+      const ana = r.candidates.find((c) => c.name === 'Ana');
+      const cy = r.candidates.find((c) => c.name === 'Cy');
+      assert.equal(ana.openCount, null);
+      assert.equal(ana.unreadable, true);
+      assert.equal(cy.openCount, null);
+      assert.equal(cy.unreadable, true);
+      assert.doesNotMatch(r.notes.join(' '), /stopped reading workloads/);
+    } finally {
+      twgFailUsers = new Set();
+      resetMembers();
+    }
+  });
+
+  it('a roster over the bulk page size is fully resolved, never silently dropped', async () => {
+    // Round 7: GET /rest/api/3/user/bulk returns a PageBeanUser, and
+    // the page size here is capped at 10 — a 12-member roster needs
+    // two pages. The lowest-load member is the 12th, so paging it in
+    // is the only way the suggestion can be right.
+    twgMembers = Array.from({ length: 12 }, (_, i) => ({ accountId: `m-${i + 1}`, name: `M${i + 1}` }));
+    twgCounts = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`m-${i + 1}`, 5]));
+    twgCounts['m-12'] = 0;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'M12');
+      assert.equal(r.suggestion.openCount, 0);
+    } finally {
+      resetMembers();
+    }
+  });
+
+  it('a partial team list is noted, never silently trusted to pick the team', async () => {
+    // Round 7: twgAll can return ok:true with complete:false when a
+    // later page fails, and teamFor used to ignore it — a partial list
+    // sorted by id can change teams[0]. The team is still picked from
+    // the partial list, but the headline's notes must say so.
+    twgTeamsPageFails = true;
+    fourMembers();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.match(r.notes.join(' '), /team list may be incomplete/);
+    } finally {
+      twgTeamsPageFails = false;
+      resetMembers();
+    }
+  });
+
+  it('identical notes are deduplicated', async () => {
+    // Round 7 note spam: the live call emitted 9 notes for 5 identical
+    // failed reads. Five identical failures must produce the note once.
+    fourMembers();
+    twgAssignedWorkFails = true;
+    try {
+      const r = await ask('MOBL-70');
+      const reads = r.notes.filter((n) => n === 'assigned work could not be read (service temporarily unavailable)');
+      assert.equal(reads.length, 1);
+    } finally {
+      twgAssignedWorkFails = false;
+      resetMembers();
+    }
+  });
+
+  it('more than one team possible: the headline says how to choose', async () => {
+    // Round 7: team order by id is deterministic but meaningless —
+    // Team Atlas for a mobile issue is arbitrary. When more than one
+    // team was possible, the headline must say how to choose one.
+    twgTeamsByUser = new Map([
+      ['rep-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+      ['asker-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+    ]);
+    fourMembers();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.team, 'Team A');
+      assert.equal(r.teamSource, 'shared');
+      assert.equal(r.teamsConsidered, 2);
+      assert.match(r.headline, /Say "from <team>" to choose a different team\./);
+    } finally {
+      twgTeamsByUser = new Map();
+      resetMembers();
+    }
+  });
+
+  it('falls through to the next team when the first has no eligible members', async () => {
+    // Round 7: a team whose whole roster is bots/inactive is
+    // deterministically unusable — try the next team (cap 3) and
+    // disclose the skip in the headline. Team A (first by id) has
+    // only the bot; Team B has Bo and Ana.
+    twgTeamsByUser = new Map([
+      ['rep-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+      ['asker-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+    ]);
+    twgMembersByTeam = new Map([
+      ['ari:cloud:identity::team/a', [{ accountId: 'm-5', name: 'config-fy26-bot' }]],
+      ['ari:cloud:identity::team/b', [
+        { accountId: 'm-2', name: 'Bo' },
+        { accountId: 'm-1', name: 'Ana' },
+      ]],
+    ]);
+    twgCounts = { 'm-1': 12, 'm-2': 3, 'm-5': 0 };
+    twgBulkOverrides = { 'm-5': { accountType: 'app', active: true } };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.team, 'Team B');
+      assert.equal(r.teamSource, 'shared');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.match(r.headline, /Team A had no eligible members/);
+      assert.match(r.headline, /on Team B \(shared by the reporter and you; 2 members checked/);
+    } finally {
+      twgTeamsByUser = new Map();
+      twgMembersByTeam = new Map();
+      twgBulkOverrides = {};
+      resetMembers();
+    }
+  });
+
+  it('a read error on the first team does not fall through', async () => {
+    // Round 7: the Dec 8 outage was global — Team Pulse failed 8
+    // minutes after Team Atlas with the same error, so the next team
+    // would have failed too. A read error returns immediately.
+    twgTeamsByUser = new Map([
+      ['rep-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+      ['asker-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+    ]);
+    twgMembersFailTeams = new Set(['ari:cloud:identity::team/a']);
+    fourMembers();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.equal(r.team, 'Team A');
+      assert.match(r.headline, /Members of Team A could not be read\./);
+      assert.doesNotMatch(r.headline, /Team B/);
+    } finally {
+      twgTeamsByUser = new Map();
+      twgMembersFailTeams = new Set();
+      resetMembers();
+    }
+  });
+
+  it('a named team with no eligible members does not fall through to unnamed teams', async () => {
+    // Round 7: falling through would override an explicit choice — the
+    // user asked for Mobile Backend, not "any team with members".
+    twgTeams = [
+      { id: 'ari:cloud:identity::team/1', name: 'Team Pulse' },
+      { id: 'ari:cloud:identity::team/2', name: 'Mobile Backend' },
+    ];
+    twgMembersByTeam = new Map([
+      ['ari:cloud:identity::team/2', [{ accountId: 'm-5', name: 'config-fy26-bot' }]],
+    ]);
+    twgBulkOverrides = { 'm-5': { accountType: 'app', active: true } };
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', team: 'mobile', context: { accountId: 'asker-1' } });
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /No active members on Mobile Backend to suggest an owner from\./);
+      assert.doesNotMatch(r.headline, /Team Pulse/);
+    } finally {
+      twgTeams = [{ id: 'ari:cloud:identity::team/1', name: 'Team Pulse' }];
+      twgMembersByTeam = new Map();
+      twgBulkOverrides = {};
+      resetMembers();
+    }
+  });
+
+  it('every team unusable: the headline names all of them', async () => {
+    twgTeamsByUser = new Map([
+      ['rep-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+      ['asker-1', [
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+      ]],
+    ]);
+    twgMembersByTeam = new Map([
+      ['ari:cloud:identity::team/a', [{ accountId: 'm-5', name: 'config-fy26-bot' }]],
+      ['ari:cloud:identity::team/b', [{ accountId: 'm-6', name: 'other-bot' }]],
+    ]);
+    twgBulkOverrides = {
+      'm-5': { accountType: 'app', active: true },
+      'm-6': { accountType: 'app', active: true },
+    };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /No active members on Team A, Team B to suggest an owner from\./);
+    } finally {
+      twgTeamsByUser = new Map();
+      twgMembersByTeam = new Map();
+      twgBulkOverrides = {};
+      resetMembers();
+    }
+  });
+
+  it('/myself returning 403 degrades to no team, never throws', async () => {
+    // Round 7: the /myself path is defense-in-depth for a precondition
+    // never observed live (Rovo always supplies the id), so it is
+    // covered by unit tests — success, 403, network error, missing
+    // accountId. With the reporter teamless and no asker id, there is
+    // no team to suggest from.
+    fourMembers();
+    twgNoTeamsFor = new Set(['rep-1']);
+    twgMyselfMode = 'forbidden';
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', context: {} });
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /No team found for Rae to suggest an owner from; this may be a temporary read problem\./);
+    } finally {
+      twgMyselfMode = 'ok';
+      twgNoTeamsFor = new Set();
+      resetMembers();
+    }
+  });
+
+  it('/myself throwing a network error degrades to no team, never throws', async () => {
+    fourMembers();
+    twgNoTeamsFor = new Set(['rep-1']);
+    twgMyselfMode = 'throws';
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', context: {} });
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /No team found for Rae to suggest an owner from; this may be a temporary read problem\./);
+    } finally {
+      twgMyselfMode = 'ok';
+      twgNoTeamsFor = new Set();
+      resetMembers();
+    }
+  });
+
+  it('/myself returning no accountId degrades to no team, never throws', async () => {
+    fourMembers();
+    twgNoTeamsFor = new Set(['rep-1']);
+    twgMyselfMode = 'empty';
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', context: {} });
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /No team found for Rae to suggest an owner from; this may be a temporary read problem\./);
+    } finally {
+      twgMyselfMode = 'ok';
+      twgNoTeamsFor = new Set();
       resetMembers();
     }
   });

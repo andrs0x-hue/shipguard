@@ -17,7 +17,7 @@
   "private": true,
   "scripts": {
     "lint": "eslint src/**/*",
-    "test": "node --experimental-test-module-mocks --test test/scoring.test.js test/enrich.test.js test/actions.test.js test/twg.test.js"
+    "test": "node --experimental-test-module-mocks --test test/scoring.test.js test/enrich.test.js test/actions.test.js test/twg.test.js test/issueContext.test.js"
   },
   "version": "0.1.0"
 }
