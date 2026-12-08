@@ -49,8 +49,10 @@ export function isDoneStatus(statusName, statusCategoryKey) {
 }
 
 // An owner only counts when the assignee is active. A deactivated account
-// (someone who left) is nobody accountable — the item is unowned.
-function hasActiveOwner(issue) {
+// (someone who left) is nobody accountable — the item is unowned. Exported
+// so the suggest-owner action can use the same definition as the scoring
+// signals (round 5 did the same for hasTestPlan).
+export function hasActiveOwner(issue) {
   const a = issue.assignee;
   return Boolean(a && (a.accountId || a.displayName) && a.active !== false);
 }

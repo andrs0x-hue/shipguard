@@ -51,17 +51,20 @@ modules:
     - key: shipguard-agent
       name: ShipGuard
       description: Answers what's blocking a release, which issues are riskiest to
-        ship, and who is overloaded — from Jira and the Teamwork Graph.
+        ship, who is overloaded, and who should own an unowned issue — from Jira
+        and the Teamwork Graph.
       prompt: resource:agent-prompt;prompt.md
       conversationStarters:
         - What is blocking this release?
         - Which issues are riskiest to ship?
         - Who is overloaded on my team?
+        - Who should own this issue?
       actions:
         - riskiest-issues
         - blocking-issues
         - release-version
         - team-overload
+        - suggest-owner
   action:
     - key: riskiest-issues
       name: Riskiest issues to ship
@@ -124,6 +127,18 @@ modules:
           required: false
           description: The team's name, or part of it. Leave empty for the team of the
             user who is asking.
+    - key: suggest-owner
+      name: Suggest an owner
+      function: suggestOwner
+      actionVerb: GET
+      description: Suggests the lowest-load member of the reporter's team as owner for one unowned work item. A suggestion only — it never assigns anyone. Use for "who should own SHIP-12".
+      inputs:
+        issueKey:
+          title: Work item key
+          type: string
+          required: false
+          description: The Jira work item key, for example SHIP-12. Leave empty to use the
+            work item open on screen.
   function:
     - key: resolver
       handler: index.handler
@@ -135,6 +150,8 @@ modules:
       handler: index.releaseVersion
     - key: teamOverload
       handler: index.teamOverload
+    - key: suggestOwner
+      handler: index.suggestOwner
     - key: issueContextStatus
       handler: index.issueContextStatus
 resources:

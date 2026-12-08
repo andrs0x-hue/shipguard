@@ -16,6 +16,18 @@ const daysAgo = (n) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000).toISOSt
 
 let serverInfoOk = true;
 let twgAssignedWorkFails = false;
+// Suggest-owner fixtures: the graph answers per-user open counts, and
+// the team roster is configurable, so the selection tests can build a
+// team with mixed loads. Defaults keep the old teamOverload behaviour
+// (Ana 12, Bo 12, both overloaded).
+let twgMembers = [
+  { accountId: 'm-1', name: 'Ana' },
+  { accountId: 'm-2', name: 'Bo' },
+];
+let twgCounts = { 'm-1': 12, 'm-2': 12 };
+let twgNoTeams = false;
+let twgNoTeamsFor = new Set();
+let twgFailUsers = new Set();
 
 // A clean, shippable search row: In Progress, owned, test plan, fresh.
 const searchIssue = (key, { assignee = { accountId: 'a-1', displayName: 'Ana', active: true } } = {}) => ({
@@ -79,6 +91,42 @@ const fakeRequestJira = async (url) => {
   if (u.includes('/issue/MOBL-1')) {
     return { ok: true, json: async () => blockingSelfIssue() };
   }
+  if (u.includes('/issue/MOBL-70?')) {
+    // The suggest-owner fixture: unowned, High, To Do, reporter Rae, no
+    // description at all (null → "" → NO_TEST_PLAN fires, raw 50).
+    return {
+      ok: true,
+      json: async () => ({
+        key: 'MOBL-70',
+        self: 'https://api.atlassian.com/ex/jira/abc123/rest/api/3/issue/10003',
+        fields: {
+          summary: 'Release seed NO-GO unowned',
+          assignee: null,
+          reporter: { accountId: 'rep-1', displayName: 'Rae' },
+          status: { name: 'To Do', statusCategory: { key: 'new' } },
+          issuetype: { name: 'Task' },
+          priority: { name: 'High' },
+          labels: [],
+          description: null,
+          created: daysAgo(2),
+          updated: daysAgo(1),
+          duedate: null,
+          fixVersions: [{ name: 'v2.4' }],
+          subtasks: [],
+          issuelinks: [],
+          resolution: null,
+        },
+      }),
+    };
+  }
+  if (u.includes('/issue/MOBL-56?')) {
+    return { ok: true, json: async () => searchIssue('MOBL-56') };
+  }
+  if (u.includes('/issue/MOBL-71?')) {
+    const done = searchIssue('MOBL-71');
+    done.fields.status = { name: 'Done', statusCategory: { key: 'done' } };
+    return { ok: true, json: async () => done };
+  }
   if (u.includes('key in (')) {
     // The blocker is never returned: invisible to the asker.
     return { ok: true, json: async () => ({ issues: [] }) };
@@ -105,11 +153,30 @@ const fakeRequestJira = async (url) => {
   return { ok: false, status: 404, json: async () => ({}) };
 };
 
-// Fake Teamwork Graph: 12 open + 2 Done items per assignee; one team with
-// two members. The assigned-work query can be switched to failing.
-const fakeRequestTeamworkGraph = async (text) => {
+// Fake Teamwork Graph: per-user open counts (twgCounts, default 12), a
+// configurable team roster (twgMembers, default Ana + Bo), and the
+// assigned-work query can be switched to failing globally
+// (twgAssignedWorkFails) or for single users (twgFailUsers). Team
+// membership can be emptied globally (twgNoTeams) or for single users
+// (twgNoTeamsFor). The assigned-work query can be switched to failing.
+const fakeRequestTeamworkGraph = async (text, variables) => {
   const t = String(text);
+  // The queried user is an identity ARI; the accountId is its last segment.
+  const acct = String(variables?.userId || '').split('/').pop();
   if (t.includes('atlassianUserInTeams')) {
+    if (twgNoTeams || twgNoTeamsFor.has(acct)) {
+      return {
+        status: 200,
+        json: async () => ({
+          data: {
+            atlassianUserInTeams: {
+              edges: [],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        }),
+      };
+    }
     return {
       status: 200,
       json: async () => ({
@@ -128,10 +195,7 @@ const fakeRequestTeamworkGraph = async (text) => {
       json: async () => ({
         data: {
           atlassianTeamMembers: {
-            edges: [
-              { node: { accountId: 'm-1', name: 'Ana' } },
-              { node: { accountId: 'm-2', name: 'Bo' } },
-            ],
+            edges: twgMembers.map((m) => ({ node: { accountId: m.accountId, name: m.name } })),
             pageInfo: { hasNextPage: false, endCursor: null },
           },
         },
@@ -139,16 +203,17 @@ const fakeRequestTeamworkGraph = async (text) => {
     };
   }
   if (t.includes('atlassianUserAssignedJiraWorkItems')) {
-    if (twgAssignedWorkFails) {
+    if (twgAssignedWorkFails || twgFailUsers.has(acct)) {
       return { status: 200, json: async () => ({ errors: [{ message: 'boom', extensions: { classification: 'ERROR' } }] }) };
     }
+    const n = twgCounts[acct] ?? 12;
     return {
       status: 200,
       json: async () => ({
         data: {
           atlassianUserAssignedJiraWorkItems: {
             edges: [
-              ...Array.from({ length: 12 }, (_, i) => ({
+              ...Array.from({ length: n }, (_, i) => ({
                 node: { key: `W-${i}`, summary: `work ${i}`, webUrl: `https://demo.atlassian.net/browse/W-${i}`, status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } },
               })),
               ...Array.from({ length: 2 }, (_, i) => ({
@@ -171,7 +236,7 @@ const fakeRoute = (strings, ...values) => strings.map((s, i) => s + (values[i] ?
 
 mock.module('@forge/api', { exports: { default: fakeApi, route: fakeRoute } });
 
-const { riskiestIssues, blockingIssues, releaseVersion, teamOverload, scoreBatch } = await import('../src/actions.js');
+const { riskiestIssues, blockingIssues, releaseVersion, teamOverload, scoreBatch, suggestOwner } = await import('../src/actions.js');
 const { scoreRaw } = await import('../src/enrich.js');
 const { resetSiteBaseUrl } = await import('../src/site.js');
 
@@ -323,5 +388,151 @@ describe('scan vs single parity (round 5)', () => {
     const raw = searchIssue('EP-1');
     raw.fields.issuetype = { name: 'Epic' };
     await assertParity(raw);
+  });
+});
+
+describe('suggestOwner (Dec 8)', () => {
+  // Four members with mixed loads: Ana 12 (over), Bo 3 (lowest), Cy 8,
+  // Di 15 (over). The default two-member roster (Ana 12, Bo 12) is
+  // restored after every test that changes it, so the teamOverload
+  // tests above keep their 12-each world.
+  const fourMembers = () => {
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-3', name: 'Cy' },
+      { accountId: 'm-4', name: 'Di' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 3, 'm-3': 8, 'm-4': 15 };
+  };
+  const resetMembers = () => {
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 12 };
+  };
+  const ask = (issueKey) => suggestOwner({ issueKey, context: { accountId: 'asker-1' } });
+
+  it('picks the lowest load under the limit and shows every candidate count', async () => {
+    fourMembers();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion.openCount, 3);
+      assert.equal(r.suggestion.line, 'Bo — 3 open items — lowest current load');
+      assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.incomplete, false);
+      assert.match(r.headline, /^Suggested owner for MOBL-70: Bo — 3 open items, lowest current load on Team Pulse \(4 members checked\)\. Counts include only work items you can see\.$/);
+      assert.doesNotMatch(r.headline, /best owner/i);
+      // Candidates are auditable: lightest first, over-limit flagged.
+      assert.deepEqual(r.candidates.map((c) => [c.name, c.openCount, c.overLimit]), [
+        ['Bo', 3, false],
+        ['Cy', 8, false],
+        ['Ana', 12, true],
+        ['Di', 15, true],
+      ]);
+      // The issue's own score rides along, same as blocking-issues.
+      assert.equal(r.score, 49);
+      assert.equal(r.verdict, 'NO-GO');
+    } finally {
+      resetMembers();
+    }
+  });
+
+  it('ties break deterministically by name', async () => {
+    twgMembers = [
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-1', name: 'Ana' },
+    ];
+    twgCounts = { 'm-1': 5, 'm-2': 5 };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Ana');
+    } finally {
+      resetMembers();
+    }
+  });
+
+  it('an already-owned issue gets no suggestion', async () => {
+    const r = await ask('MOBL-56');
+    assert.equal(r.suggestion, null);
+    assert.match(r.headline, /MOBL-56 already has an owner \(Ana\)\. No suggestion needed\./);
+  });
+
+  it('a Done issue gets no suggestion', async () => {
+    const r = await ask('MOBL-71');
+    assert.equal(r.suggestion, null);
+    assert.match(r.headline, /MOBL-71 is Done\. No owner suggestion needed\./);
+  });
+
+  it('nobody under the limit: no suggestion, lowest shown as over-limit context', async () => {
+    // Default roster Ana 12, Bo 12 — both over the limit.
+    const r = await ask('MOBL-70');
+    assert.equal(r.suggestion, null);
+    assert.match(r.headline, /Nobody on Team Pulse is under the 10 open-item limit\. Lowest current load is Ana with 12 open items \(over the limit\), so no suggestion\./);
+    assert.equal(r.candidates[0].name, 'Ana');
+    assert.equal(r.candidates[0].openCount, 12);
+    assert.equal(r.candidates[0].overLimit, true);
+  });
+
+  it('a failed member read flags incomplete and never reads as zero', async () => {
+    fourMembers();
+    twgFailUsers = new Set(['m-1']);
+    try {
+      const r = await ask('MOBL-70');
+      // Ana's read failed, so the suggestion still goes to Bo (3) — but
+      // the headline discloses the gap, and Ana is listed as unreadable.
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.incomplete, true);
+      assert.match(r.headline, /\(some signals could not be read\)/);
+      const ana = r.candidates.find((c) => c.name === 'Ana');
+      assert.equal(ana.openCount, null);
+      assert.equal(ana.unreadable, true);
+    } finally {
+      twgFailUsers = new Set();
+      resetMembers();
+    }
+  });
+
+  it('no team anywhere: no suggestion', async () => {
+    twgNoTeams = true;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /Could not find a team for Rae to suggest an owner from\./);
+    } finally {
+      twgNoTeams = false;
+    }
+  });
+
+  it("falls back to the asker's team when the reporter has none", async () => {
+    fourMembers();
+    twgNoTeamsFor = new Set(['rep-1']);
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.suggestion.name, 'Bo');
+    } finally {
+      twgNoTeamsFor = new Set();
+      resetMembers();
+    }
+  });
+
+  it('counts come from the same assignedWorkOpen() the overload path uses', async () => {
+    // Same stubbed graph answers, two actions: the counts must agree,
+    // or the suggestion and the overload answer would contradict each
+    // other on the same live data.
+    fourMembers();
+    try {
+      const s = await ask('MOBL-70');
+      const o = await teamOverload({ context: { accountId: 'asker-1' } });
+      const byName = new Map(o.members.map((m) => [m.name, m.openCount]));
+      for (const c of s.candidates) {
+        if (!c.unreadable) assert.equal(c.openCount, byName.get(c.name), c.name);
+      }
+    } finally {
+      resetMembers();
+    }
   });
 });

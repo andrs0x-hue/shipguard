@@ -1,10 +1,12 @@
-// ShipGuard: four Rovo actions (all GET, so Rovo automation rules can call
+// ShipGuard: five Rovo actions (all GET, so Rovo automation rules can call
 // them too). Each action answers one question the agent prompt routes to it:
 //
 //   - riskiestIssues:  "which issues are riskiest to ship?"
 //   - blockingIssues:  "what's blocking release X / issue Y?"
 //   - releaseVersion:  "what's blocking this release?" (a fix version)
 //   - teamOverload:    "who is overloaded?"
+//   - suggestOwner:    "who should own this unowned issue?" (a suggestion
+//                        only — it never assigns anyone)
 //
 // All reads run as the user asking (api.asUser()), so results are
 // permission-filtered to what that person can already see. Actions never
@@ -39,7 +41,7 @@
 
 import api, { route } from "@forge/api";
 import { twgAll, Q, userAri, assignedWorkOpen } from "./twg.js";
-import { normalizeJiraIssue, isDoneStatus, isClosedNotShipped } from "./scoring.js";
+import { normalizeJiraIssue, isDoneStatus, isClosedNotShipped, hasActiveOwner } from "./scoring.js";
 import { enrichStaleDeps, scoreRaw } from "./enrich.js";
 import { BUILD_ID } from "./build.js";
 
@@ -58,6 +60,11 @@ const logScoreRows = (rows) => log("score-rows", { build: BUILD_ID, rows: rows.m
 // return the partial answer.
 const TIME_BUDGET_MS = 45_000;
 const SCORE_POOL = 5;
+
+// The open-item limit behind both the overload bands and the
+// suggest-owner cutoff: above 10 open items a person is overloaded, so
+// they are never suggested as an owner.
+const OVERLOAD_LIMIT = 10;
 
 // Rovo puts the person chatting in payload.context.accountId.
 const askerOf = (payload) => payload?.context?.accountId || null;
@@ -529,4 +536,170 @@ export async function teamOverload(payload) {
 
   log("team-overload", { ms: Date.now() - t0, team: team.name, members: rows.length, overloaded: overloaded.length, maxOpen, failedReads, notes: notes.length });
   return { build: BUILD_ID, headline, team: team.name, members: rows, notes };
+}
+
+// The asker's or reporter's first visible team, via the same
+// team-membership path teamOverload uses. Returns { team, error } and
+// never touches notes — the caller decides whether a failed read is
+// worth a note (a reporter read that fails while the asker fallback
+// succeeds is one note, not a headline).
+async function teamFor(accountId) {
+  const res = await twgAll("userTeams", Q.userTeams, { userId: userAri(accountId) }, "atlassianUserInTeams");
+  if (!res.ok) return { team: null, error: res.error };
+  const teams = res.nodes.map((t) => ({ id: t.id, name: t.displayName }));
+  return { team: teams.length > 0 ? teams[0] : null, error: null };
+}
+
+// Action 5: who should own this unowned issue?
+// A GET SUGGESTION, not an assignment: it never assigns anyone, needs
+// no write scope and no confirmation flow — the agent suggests, a human
+// assigns. It answers "who should own this issue?" by finding the
+// reporter's team (asker's team as fallback — the asker is usually on
+// the same team), counting every member's open items through the same
+// assignedWorkOpen() the overload path uses, excluding anyone above 10
+// open items, and returning the member with the lowest current load.
+// The person is called the "lowest current load", never the "best
+// owner": load is the only thing measured here, not skill or fit.
+// Returns a headline (verbatim, with the visibility caveat), the
+// suggestion as a pre-rendered `line` the agent copies exactly, and
+// the top 5 candidates with their counts, so the suggestion is
+// auditable. A failed member read after retries flags the response
+// `incomplete` and adds "(some signals could not be read)" to the
+// headline — the same guard as the release headline.
+export async function suggestOwner(payload) {
+  const t0 = Date.now();
+  const notes = [];
+  // Log the context issueKey, as blockingIssues does: this is the check
+  // for whether Rovo supplies the work item open on screen.
+  log("suggest-context", { contextIssueKey: String(payload?.context?.jira?.issueKey || "").trim().toUpperCase() || null, hasJiraContext: Boolean(payload?.context?.jira) });
+  const key = String(payload?.issueKey || payload?.context?.jira?.issueKey || "").trim().toUpperCase();
+  if (!key) return { error: "Which work item? Give me a key such as SHIP-12." };
+
+  const res = await api.asUser().requestJira(route`/rest/api/3/issue/${key}?fields=${FULL_FIELDS}`);
+  if (res.status === 404) return { error: `${key} does not exist or you cannot see it.` };
+  if (!res.ok) return { error: `Could not read ${key} (${res.status}).` };
+  const raw = await res.json();
+  const issue = normalizeJiraIssue(raw);
+  // The issue itself scores through scoreRaw() — the same sequence the
+  // scan path uses — so the suggestion carries the same score the panel
+  // and the scan show for it.
+  const selfRow = await scoreRaw(raw, { notes });
+
+  const visibility = "Counts include only work items you can see.";
+  const base = {
+    build: BUILD_ID,
+    key,
+    summary: selfRow.summary,
+    status: selfRow.status,
+    webUrl: selfRow.webUrl,
+    link: mdLink(key, selfRow.webUrl),
+    line: `${mdLink(key, selfRow.webUrl)} — ${selfRow.score}/100 ${selfRow.verdict} — ${selfRow.summary || key}`,
+    score: selfRow.score,
+    rawScore: selfRow.rawScore,
+    verdict: selfRow.verdict,
+    confidence: selfRow.confidence,
+    incomplete: Boolean(selfRow.incomplete),
+    topReasons: selfRow.reasons.slice(0, 3),
+  };
+
+  // A Done item needs no owner, and an item with an active owner needs
+  // no suggestion — a deactivated assignee counts as unowned, same
+  // definition the scoring signals use.
+  if (isDoneStatus(issue.status, issue.statusCategory)) {
+    return { ...base, headline: `${key} is Done. No owner suggestion needed. ${visibility}`, team: null, suggestion: null, candidates: [], notes };
+  }
+  if (hasActiveOwner(issue)) {
+    const ownerName = issue.assignee.displayName || issue.assignee.accountId;
+    return { ...base, headline: `${key} already has an owner (${ownerName}). No suggestion needed. ${visibility}`, team: null, suggestion: null, candidates: [], notes };
+  }
+
+  // The reporter's team grounds the suggestion: the new owner should sit
+  // with the people who filed and work on this item. When the reporter
+  // has no visible team, fall back to the asker's teams (same path
+  // teamOverload uses) — the asker is usually on the same team.
+  const reporter = issue.reporter;
+  let team = null;
+  let reporterError = null;
+  if (reporter?.accountId) {
+    ({ team, error: reporterError } = await teamFor(reporter.accountId));
+  }
+  if (!team) {
+    const askerId = askerOf(payload);
+    const askerRes = askerId ? await teamFor(askerId) : { team: null, error: null };
+    team = askerRes.team;
+    if (team && reporterError) notes.push(`reporter's teams could not be read (${reporterError}); used your teams instead`);
+  }
+  if (!team) {
+    return { ...base, headline: `Could not find a team for ${reporter?.displayName || key} to suggest an owner from. ${visibility}`, team: null, suggestion: null, candidates: [], notes };
+  }
+
+  const membersRes = await twgAll("teamMembers", Q.teamMembers, { teamAri: team.id }, "atlassianTeamMembers");
+  if (!membersRes.ok) {
+    return { ...base, headline: `Members of ${team.name} could not be read. ${visibility}`, team: team.name, suggestion: null, candidates: [], notes };
+  }
+  if (!membersRes.complete) notes.push("member list may be incomplete");
+
+  // One count per member, from the same assignedWorkOpen() the overload
+  // path uses (promise-memoized, statusCategory-based, early-exit above
+  // 20). A failed read is NOT zero — the member is unreadable and the
+  // response is flagged incomplete. A lower-bound count is a minimum,
+  // not an exact number: it still ranks, but the candidate row says
+  // "at least N".
+  const rows = [];
+  let failedReads = 0;
+  for (const m of membersRes.nodes) {
+    const { count, lowerBound, error } = await assignedTo(m.accountId, notes, 4);
+    const name = m.name || (await personName(m.accountId));
+    // A person has no link in the Teamwork Graph node (unlike a work
+    // item, which carries webUrl), so the line uses the plain name —
+    // never an invented profile URL.
+    if (error) {
+      failedReads += 1;
+      rows.push({ name, accountId: m.accountId, openCount: null, lowerBound: false, unreadable: true, overLimit: false, link: name, line: `${name} — workload could not be read` });
+      continue;
+    }
+    rows.push({
+      name,
+      accountId: m.accountId,
+      openCount: count,
+      lowerBound,
+      unreadable: false,
+      overLimit: count > OVERLOAD_LIMIT,
+      link: name,
+      line: `${name} — ${lowerBound ? `at least ${count}` : count} open items${count > OVERLOAD_LIMIT ? " (over the 10-item limit)" : ""}`,
+    });
+  }
+  // Readable members first, lightest load first; ties break by name,
+  // then accountId, so the same data always suggests the same person.
+  // Unreadable members sort last (null counts as -1), never as zero-load.
+  rows.sort((a, b) => (a.openCount ?? -1) - (b.openCount ?? -1) || String(a.name).localeCompare(String(b.name)) || String(a.accountId).localeCompare(String(b.accountId)));
+  const readable = rows.filter((r) => !r.unreadable);
+  const underLimit = readable.filter((r) => !r.overLimit);
+  const candidates = rows.slice(0, 5);
+
+  const incompleteClause = failedReads > 0 ? " (some signals could not be read)" : "";
+  const lowest = readable.length > 0 ? readable[0] : null;
+  const suggestion = underLimit.length > 0 ? underLimit[0] : null;
+  const suggestionOut = suggestion ? {
+    name: suggestion.name,
+    accountId: suggestion.accountId,
+    openCount: suggestion.openCount,
+    lowerBound: suggestion.lowerBound,
+    link: suggestion.name,
+    line: `${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items — lowest current load`,
+  } : null;
+
+  // No suggestion when nobody is under the limit — but the lowest count
+  // is still listed (in `candidates`, marked overLimit) so the agent can
+  // show the context instead of inventing another person.
+  const headline = suggestion
+    ? `Suggested owner for ${key}: ${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items, lowest current load on ${team.name} (${readable.length} members checked). ${visibility}${incompleteClause}`
+    : lowest
+      ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open items (over the limit), so no suggestion. ${visibility}${incompleteClause}`
+      : `Every member's workload on ${team.name} could not be read, so no owner can be suggested. ${visibility}${incompleteClause}`;
+
+  // No per-member names or account IDs in logs (PRIVACY.md: no personal
+  // data retention) — counts and flags only, as in team-overload.
+  log("suggest-owner", { ms: Date.now() - t0, key, team: team.name, suggested: Boolean(suggestion), candidates: candidates.length, failedReads, notes: notes.length });
+  return { ...base, headline, team: team.name, suggestion: suggestionOut, candidates, incomplete: failedReads > 0 || Boolean(selfRow.incomplete), notes };
 }
