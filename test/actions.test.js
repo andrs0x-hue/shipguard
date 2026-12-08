@@ -44,6 +44,10 @@ let twgNoMembers = false;
 // Atlassian user.
 let twgBulkOverrides = {};
 let twgBulkFails = false;
+// Last URL the bulk branch received, for the URL-shape regression test
+// (round 8): the live failure was a percent-encoded query string, so the
+// test pins that the call carries literal accountId= params.
+let lastBulkUrl = '';
 // /myself fixture: how GET /rest/api/3/myself answers — 'ok' (the
 // default), 'forbidden' (403), 'throws' (network error), or 'empty'
 // (200 with no accountId). The asker fallback must survive all four.
@@ -117,6 +121,13 @@ const blockingSelfIssue = () => ({
 
 const fakeRequestJira = async (url) => {
   const u = String(url);
+  // The mock inspects raw JQL fragments ('parent = ', 'assignee = "..."')
+  // — with a faithful `route` (below) those arrive percent-encoded, so
+  // decode once for the substring checks. The /user/bulk branch below
+  // deliberately keeps the RAW url: `new URL(...).searchParams` decodes
+  // it itself, and that is exactly what catches a wrongly-built bulk
+  // URL (encoded blob → zero accountId params).
+  const d = (() => { try { return decodeURIComponent(u); } catch { return u; } })();
   if (u.includes('serverInfo')) {
     return serverInfoOk
       ? { ok: true, json: async () => ({ baseUrl: 'https://demo.atlassian.net' }) }
@@ -133,6 +144,7 @@ const fakeRequestJira = async (url) => {
   }
   if (u.includes('/user/bulk')) {
     // GET /rest/api/3/user/bulk?accountId=... — the bot/inactive filter.
+    lastBulkUrl = u;
     // The real endpoint returns a PageBeanUser ({ values, isLast,
     // maxResults, startAt, total }), not a bare array — and the page
     // size here is capped at 10 below the requested maxResults, so the
@@ -192,24 +204,24 @@ const fakeRequestJira = async (url) => {
     done.fields.status = { name: 'Done', statusCategory: { key: 'done' } };
     return { ok: true, json: async () => done };
   }
-  if (u.includes('key in (')) {
+  if (d.includes('key in (')) {
     // The blocker is never returned: invisible to the asker.
     return { ok: true, json: async () => ({ issues: [] }) };
   }
   if (u.includes('/remotelink')) return { ok: true, json: async () => [] };
-  if (u.includes('parent = ')) return { ok: true, json: async () => ({ issues: [] }) };
+  if (d.includes('parent = ')) return { ok: true, json: async () => ({ issues: [] }) };
   if (u.includes('search/jql')) {
     // Zero-count corroboration: `assignee = "<id>" AND statusCategory !=
     // Done`, maxResults=1. The fake answers [] (verified 0) unless the
     // accountId is in the contradicts set (Jira has an open item the
     // graph missed) or the global failure flag is set.
-    const corroborated = u.match(/assignee = "([^"]+)"/);
+    const corroborated = d.match(/assignee = "([^"]+)"/);
     if (corroborated) {
       if (twgCorroborationFails) return { ok: false, status: 500, json: async () => ({}) };
       if (twgCorroborationContradicts.has(corroborated[1])) return { ok: true, json: async () => ({ issues: [searchIssue('W-0')] }) };
       return { ok: true, json: async () => ({ issues: [] }) };
     }
-    if (u.includes('assignee is EMPTY')) {
+    if (d.includes('assignee is EMPTY')) {
       return { ok: true, json: async () => ({ issues: [searchIssue('UN-1', { assignee: null })] }) };
     }
     const page = u.includes('nextPageToken=tok-4')
@@ -333,7 +345,27 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
 const fakeApi = {
   asUser: () => ({ requestJira: fakeRequestJira, requestTeamworkGraph: fakeRequestTeamworkGraph }),
 };
-const fakeRoute = (strings, ...values) => strings.map((s, i) => s + (values[i] ?? '')).join('');
+// Faithful to the real @forge/api `route` (out/safeUrl.js): once the
+// template passes `?` (or `#`), every interpolated value is
+// percent-encoded — EXCEPT a URLSearchParams, which passes through via
+// .toString(). The naive concat this replaced hid the live bulk bug:
+// resolveMemberTypes interpolated a whole pre-built query string, which
+// the real route encoded into one garbage parameter, so Jira saw no
+// accountId params and answered 400 while every test stayed green.
+// Any future whole-string interpolation fails the same way here now.
+const fakeRoute = (strings, ...values) => {
+  let out = '';
+  let query = false;
+  strings.forEach((s, i) => {
+    if (s.includes('?') || s.includes('#')) query = true;
+    out += s;
+    if (i < values.length) {
+      const v = values[i];
+      out += query ? (v instanceof URLSearchParams ? v.toString() : encodeURIComponent(v)) : v;
+    }
+  });
+  return out;
+};
 
 mock.module('@forge/api', { exports: { default: fakeApi, route: fakeRoute } });
 
@@ -884,22 +916,42 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
-  it('a bulk lookup failure keeps the roster, with a note', async () => {
-    // A transient Jira failure must not kill the whole suggestion — the
-    // roster is kept unfiltered, and the note says the types could not
-    // be verified.
+  it('a bulk lookup failure suggests nobody, never a bot', async () => {
+    // Round 8, live 8 Dec: the bulk call failed on every run (400 —
+    // the whole query string was percent-encoded by `route`), the
+    // roster was kept unfiltered, and config-fy26-bot was suggested as
+    // the owner. A headline warning did not stop the bot being THE
+    // suggestion. A suggestion over unverified members is worse than no
+    // suggestion, so the action returns honestly instead of keeping
+    // the roster. This overrides the round-7 "keep the roster" approval.
     fourMembers();
     twgBulkFails = true;
     try {
       const r = await ask('MOBL-70');
-      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /Member types on Team Pulse could not be verified, so no owner can be suggested\./);
       assert.match(r.notes.join(' '), /member types could not be verified/);
-      // Round 7: the agent drops notes, so the verification failure
-      // must be in the headline too — otherwise a bot can be suggested
-      // in a degraded run without the answer saying so.
-      assert.match(r.headline, /could not verify these are active people/);
     } finally {
       twgBulkFails = false;
+      resetMembers();
+    }
+  });
+
+  it('the bulk call sends literal accountId params, never one encoded blob', async () => {
+    // Regression for the live 8 Dec failure: resolveMemberTypes passed
+    // a whole pre-built query string through `route`, which percent-
+    // encoded it into a single garbage parameter — Jira saw no
+    // accountId params and answered 400, while every test stayed green
+    // because the old fakeRoute was a naive concat. The faithful
+    // fakeRoute above encodes like the real one, so this test fails
+    // unless the call uses URLSearchParams.
+    fourMembers();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.match(lastBulkUrl, /accountId=m-2/);
+      assert.doesNotMatch(lastBulkUrl, /%3D|%26/);
+    } finally {
       resetMembers();
     }
   });

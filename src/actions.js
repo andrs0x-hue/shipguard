@@ -648,13 +648,11 @@ async function askerIdForSuggest(payload) {
 // work, in one Jira call per page: GET /rest/api/3/user/bulk?accountId=...
 // Keeps only accountType === "atlassian" and active === true — the same
 // filter findPerson already uses. Returns { eligible, error }: eligible
-// is a Set of verified ids, or null when the call itself failed (the
-// caller then proceeds unfiltered, with a note — a transient Jira
-// failure must not kill the whole suggestion). An id the bulk call does
-// not return is NOT verified and is excluded: an unverifiable member is
-// never suggested. Never detects bots by name — config-fy26-bot was
-// suggested live on MOBL-73, and a name check would miss the next bot
-// with a human name.
+// is a Set of verified ids, or null when the call itself failed. An id
+// the bulk call does not return is NOT verified and is excluded: an
+// unverifiable member is never suggested. Never detects bots by name —
+// config-fy26-bot was suggested live on MOBL-73, and a name check would
+// miss the next bot with a human name.
 //
 // Two things the round-6 version got wrong (round 7, verified against
 // the Jira docs): the endpoint returns a PageBeanUser — { values,
@@ -664,23 +662,43 @@ async function askerIdForSuggest(payload) {
 // is paged with startAt until isLast (the docs sample shows maxResults
 // 100 by default — ask for 100 explicitly and page anyway, so a
 // server-side cap below that can never silently drop members).
+//
+// And the live 8 Dec failure (round 8): the query string was built by
+// hand (`accountId=...&accountId=...&startAt=...`) and interpolated
+// into `route` as ONE value — but `route` percent-encodes every
+// interpolated value once the template passes `?`, so Jira received
+// one garbage parameter (`accountId%3D...%26...`) and no accountId
+// params at all, and answered 400. The bulk call therefore failed on
+// every live run while every test stayed green (the test double's
+// fakeRoute was a naive concat that never encoded anything). The
+// params below are a URLSearchParams, which `route` passes through
+// via .toString() unencoded — the only interpolation shape that
+// survives `route` with more than one query parameter. Every other
+// `route` call in this codebase interpolates single values, which
+// encoding handles correctly; this was the only whole-string one.
 async function resolveMemberTypes(accountIds) {
   if (accountIds.length === 0) return { eligible: new Set(), error: null };
   const byId = new Map();
   let startAt = 0;
   for (;;) {
-    const qs = [
-      ...accountIds.map((id) => `accountId=${encodeURIComponent(id)}`),
-      `startAt=${startAt}`,
-      "maxResults=100",
-    ].join("&");
+    // URLSearchParams, not a hand-built string: `route` encodes a plain
+    // string interpolation (see above) but passes a URLSearchParams
+    // through via .toString().
+    const params = new URLSearchParams();
+    for (const id of accountIds) params.append("accountId", id);
+    params.set("startAt", String(startAt));
+    params.set("maxResults", "100");
     let res;
     try {
-      res = await api.asUser().requestJira(route`/rest/api/3/user/bulk?${qs}`);
+      res = await api.asUser().requestJira(route`/rest/api/3/user/bulk?${params}`);
     } catch (e) {
+      log("user-bulk", { requested: accountIds.length, returned: 0, eligible: 0, failed: true });
       return { eligible: null, error: String(e?.message || e) };
     }
-    if (!res.ok) return { eligible: null, error: `user bulk lookup failed (${res.status})` };
+    if (!res.ok) {
+      log("user-bulk", { requested: accountIds.length, returned: 0, eligible: 0, failed: true, status: res.status });
+      return { eligible: null, error: `user bulk lookup failed (${res.status})` };
+    }
     const json = await res.json();
     // Defensive: the endpoint documents a PageBeanUser, but accept a
     // bare array too (older clients / test doubles return one).
@@ -695,6 +713,10 @@ async function resolveMemberTypes(accountIds) {
     const u = byId.get(id);
     if (u && u.accountType === "atlassian" && u.active) eligible.add(id);
   }
+  // Counts and flags only — no accountIds or names (PRIVACY.md). This
+  // line is the live evidence for the next bulk failure: the 8 Dec run
+  // logged nothing here, so the 400 hid behind a headline warning.
+  log("user-bulk", { requested: accountIds.length, returned: byId.size, eligible: eligible.size, failed: false });
   return { eligible, error: null };
 }
 
@@ -921,7 +943,6 @@ export async function suggestOwner(payload) {
   let teamSource = null; // "named" | "shared" | "reporter" | "asker"
   let teamsConsidered = 0;
   let members = [];
-  let bulkFailed = false;
   const triedUnusable = [];
   for (const entry of queue) {
     const mRes = await twgAll("teamMembers", Q.teamMembers, { teamAri: entry.team.id }, "atlassianTeamMembers", 4, { deadline: twgDeadline });
@@ -954,21 +975,28 @@ export async function suggestOwner(payload) {
     // findPerson already uses. This runs BEFORE the workload reads, so
     // ineligible members cost no graph calls at all. An id the bulk call
     // does not return is NOT verified and is excluded: an unverifiable
-    // member is never suggested. If the bulk call itself fails, the
-    // roster is kept unfiltered with a note — a transient Jira failure
-    // must not kill the whole suggestion — but the headline must say
-    // the types could not be verified (round 7: notes get dropped by
-    // the agent, and a bot can be suggested in a degraded run).
+    // member is never suggested.
+    //
+    // If the bulk call itself fails, there is NO suggestion at all — not
+    // the old round-7 behaviour of keeping the roster unfiltered with a
+    // headline warning. Live evidence, 8 Dec: the bulk call failed on
+    // every run (the whole query string was percent-encoded by `route`,
+    // so Jira answered 400), the roster was kept, and config-fy26-bot
+    // was suggested as the owner — the warning in the headline did not
+    // stop the bot being THE suggestion, which is exactly the failure
+    // the filter exists to prevent. A suggestion over unverified members
+    // is worse than no suggestion. The failure is a Jira-side failure,
+    // not team-specific, so there is no point trying the next team.
     const { eligible, error: bulkError } = await resolveMemberTypes(mRes.nodes.map((m) => m.accountId));
-    let eligibleMembers = mRes.nodes;
-    if (eligible) {
-      const skipped = eligibleMembers.filter((m) => !eligible.has(m.accountId));
-      eligibleMembers = eligibleMembers.filter((m) => eligible.has(m.accountId));
-      if (skipped.length > 0) pushNote(notes, `${skipped.length} member${skipped.length > 1 ? "s" : ""} skipped (bot, inactive, or unverifiable accounts cannot be suggested as owners)`);
-    } else {
-      bulkFailed = true;
-      pushNote(notes, `member types could not be verified (${bulkError}); bots or inactive members may be listed`);
+    if (!eligible) {
+      pushNote(notes, `member types could not be verified (${bulkError})`);
+      logTeamDiag(entry.source);
+      logOutcome(entry.team.name, false, 0, 0);
+      return { ...base, headline: `Member types on ${entry.team.name} could not be verified, so no owner can be suggested. ${visibility}`, team: entry.team.name, suggestion: null, candidates: [], notes };
     }
+    const skipped = mRes.nodes.filter((m) => !eligible.has(m.accountId));
+    const eligibleMembers = mRes.nodes.filter((m) => eligible.has(m.accountId));
+    if (skipped.length > 0) pushNote(notes, `${skipped.length} member${skipped.length > 1 ? "s" : ""} skipped (bot, inactive, or unverifiable accounts cannot be suggested as owners)`);
     if (eligibleMembers.length === 0) {
       if (!mRes.complete) {
         logTeamDiag(entry.source);
@@ -1102,15 +1130,14 @@ export async function suggestOwner(payload) {
   // under the limit" — those members might be under the limit, the
   // graph just could not prove it.
   // Verification failures belong in the HEADLINE, not only in notes
-  // (round 7): the agent drops notes, so a suggestion emitted while
-  // the member types could not be verified could still present a bot
-  // as the lowest load. The corroboration flag only ever co-occurs
-  // with a suggestion — the check loop breaks on its first error,
-  // keeping that candidate — so it is attached to the suggestion
-  // headline only; the bulk flag also rides on the nobody-under-limit
-  // headline, which names the lowest person too.
+  // (round 7): the agent drops notes. The corroboration flag only ever
+  // co-occurs with a suggestion — the check loop breaks on its first
+  // error, keeping that candidate — so it is attached to the suggestion
+  // headline only. There is no bulk flag any more: a failed bulk call
+  // now returns "no suggestion" before any candidate is picked (round
+  // 8 — a headline warning did not stop a bot being THE suggestion),
+  // so a suggestion can only ever name a verified member.
   const verifyFlags = [
-    bulkFailed ? "could not verify these are active people" : null,
     corroborationFailed ? "could not verify the workload against Jira" : null,
   ].filter(Boolean);
   const verifyClause = verifyFlags.length > 0 ? `; ${verifyFlags.join("; ")}` : "";
@@ -1135,7 +1162,7 @@ export async function suggestOwner(payload) {
     : unverifiedCount > 0 && underLimit.length === 0
       ? `The lowest-load members on ${team.name} could not be verified against Jira, so no owner can be suggested. ${visibility}${incompleteClause}`
       : lowest
-        ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open items (over the limit${bulkFailed ? "; could not verify these are active people" : ""}), so no suggestion. ${visibility}${incompleteClause}`
+        ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open items (over the limit), so no suggestion. ${visibility}${incompleteClause}`
         : `Every member's workload on ${team.name} could not be read, so no owner can be suggested. ${visibility}${incompleteClause}`;
 
   // No per-member names or account IDs in logs (PRIVACY.md: no personal
