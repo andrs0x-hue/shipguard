@@ -995,6 +995,81 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
+  it('a regular-account bot passes the bulk filter — the filter only catches accountType app', async () => {
+    // Round 8, live 8 Dec: GET /rest/api/3/user/bulk answered
+    // requested:7, returned:7, eligible:7 for Mobile Backend — the
+    // bulk call SUCCEEDED and config-fy26-bot's record is accountType
+    // "atlassian" with active true, so the filter cannot see it. The
+    // filter is correct for real Jira (system/app users are accountType
+    // "app", and appType "agent" marks Rovo Agent accounts) — but a
+    // pseudo-user seeded as a regular account is indistinguishable
+    // from a human in every field the bulk endpoint returns
+    // (accountType/active are the only type signals; appType exists
+    // only when accountType is "app"; email is privacy-controlled and
+    // proves nothing about bot-ness). This test PINS that premise:
+    // it documents a limitation, it does not approve suggesting the
+    // bot. If a reliable signal is ever found, this test is the one
+    // that must change first.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-5', name: 'config-fy26-bot' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 3, 'm-5': 0 };
+    // No bulk override: the bot's record is atlassian + active, as live.
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...args) => { lines.push(args.join(' ')); };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'config-fy26-bot');
+    } finally {
+      console.log = origLog;
+      resetMembers();
+    }
+    const logged = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const bulk = logged.find((o) => o.shipguard === 'user-bulk');
+    assert.ok(bulk, 'expected a user-bulk log line');
+    assert.equal(bulk.requested, 3);
+    assert.equal(bulk.returned, 3);
+    assert.equal(bulk.eligible, 3);
+    assert.equal(bulk.failed, false);
+  });
+
+  it('a corroboration flip re-sorts the candidates: the flipped member drops out, the next real candidate drops in', async () => {
+    // Round 8, live 8 Dec: Mobile Backend, 7 members, Cassi's 0 was
+    // contradicted by Jira and flipped to null — but candidates were
+    // sliced from the pre-flip order, so Cassi kept a top-5 slot and
+    // Max (0 items, legitimately 0 after MOBL-70 was unassigned) was
+    // cut from the displayed list. The suggestion itself (from
+    // underLimit) was unaffected; only the displayed list was wrong.
+    // The bot stays eligible here on purpose: its bulk record is
+    // atlassian+active, so the filter cannot see it — that premise is
+    // pinned by the test above, not this one.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Andre Andrs' },
+      { accountId: 'm-2', name: 'Max Taylor' },
+      { accountId: 'm-3', name: 'config-fy26-bot' },
+      { accountId: 'm-4', name: 'Emma Paris' },
+      { accountId: 'm-5', name: 'Jennifer Evans' },
+      { accountId: 'm-6', name: 'Kevin Campbell' },
+      { accountId: 'm-7', name: 'Cassi Owens' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 0, 'm-3': 0, 'm-4': 0, 'm-5': 0, 'm-6': 0, 'm-7': 0 };
+    twgCorroborationContradicts = new Set(['m-7']);
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'config-fy26-bot');
+      assert.equal(r.candidates.find((c) => c.name === 'Max Taylor')?.openCount, 0);
+      assert.equal(r.candidates.find((c) => c.name === 'Cassi Owens'), undefined);
+      assert.match(r.headline, /6 members checked/);
+      assert.match(r.notes.join(' '), /Cassi Owens was skipped: Jira shows open work the Teamwork Graph missed/);
+    } finally {
+      twgCorroborationContradicts = new Set();
+      resetMembers();
+    }
+  });
+
   it('all 0-count candidates contradicted: no suggestion, honest headline', async () => {
     twgCounts = { 'm-1': 0, 'm-2': 0 };
     twgCorroborationContradicts = new Set(['m-1', 'm-2']);

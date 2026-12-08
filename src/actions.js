@@ -1069,7 +1069,10 @@ export async function suggestOwner(payload) {
   // Unreadable or unverified members sort last (null counts as
   // Infinity), never as zero-load — a member whose workload could not
   // be read must never outrank a member with 0 real open items.
-  rows.sort((a, b) => (a.openCount ?? Infinity) - (b.openCount ?? Infinity) || String(a.name).localeCompare(String(b.name)) || String(a.accountId).localeCompare(String(b.accountId)));
+  // The comparator is reused after the corroboration loop below: a
+  // flip changes a count to null, which changes the order.
+  const byLoad = (a, b) => (a.openCount ?? Infinity) - (b.openCount ?? Infinity) || String(a.name).localeCompare(String(b.name)) || String(a.accountId).localeCompare(String(b.accountId));
+  rows.sort(byLoad);
 
   // A 0 from the Teamwork Graph can be a read that came back empty
   // with no error (the trap twg.js documents), not a genuinely empty
@@ -1099,6 +1102,17 @@ export async function suggestOwner(payload) {
     row.line = `${row.name} — workload could not be verified`;
     pushNote(notes, `${row.name} was skipped: Jira shows open work the Teamwork Graph missed`);
   }
+
+  // Re-sort after the flip above: corroboration changes a 0 to null,
+  // which moves that row last — without this, the flipped member keeps
+  // the top-5 slot its old 0 earned and pushes a real candidate out of
+  // the displayed list. Live 8 Dec (round 8): Cassi flipped, Max (0
+  // items) was cut from the displayed candidates while Cassi's
+  // "workload could not be verified" row took her place — the
+  // suggestion itself comes from underLimit below and was unaffected,
+  // only the displayed list was wrong. The skip stays disclosed in
+  // notes either way.
+  rows.sort(byLoad);
 
   const readable = rows.filter((r) => !r.unreadable && !r.unverified);
   const underLimit = readable.filter((r) => !r.overLimit);
