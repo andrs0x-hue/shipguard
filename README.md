@@ -18,22 +18,23 @@ ShipGuard answers one question for a software team: **is this safe to ship?**
   - *"what's blocking SHIP-12?"* → `blocking-issues` (blockers + their scores)
   - *"what's blocking this release?" / "is v2.4 ready?"* → `release-version` (weakest-link verdict for a fix version)
   - *"who is overloaded?"* → `team-overload` (open-item counts per team member from the Teamwork Graph; returns no verdict)
+  - *"who should own this issue?"* → `suggest-owner` (suggests the lowest-load member of the reporter's team for an unowned item — a suggestion only, it never assigns anyone)
 - **No paid LLM, no Forge LLM** — the agent is Rovo itself; the app only supplies data via GET actions. Scoring is deterministic rules, not a model call.
 
 ## Project layout
 
 ```
 shipguard/
-├── manifest.yml            # issuePanel + issueContext + rovo:agent + 4 actions + 9 scopes
+├── manifest.yml            # issuePanel + issueContext + rovo:agent + 5 actions + 9 scopes
 ├── package.json            # @forge/api, @forge/react, @forge/resolver, @forge/bridge
 ├── prompts/prompt.md       # Rovo agent prompt (what each action answers)
 ├── src/
-│   ├── index.js            # entry: panel resolver + 4 Rovo action handlers + issueContextStatus
+│   ├── index.js            # entry: panel resolver + 5 Rovo action handlers + issueContextStatus
 │   ├── scoring.js          # PURE scoring engine — no Forge imports, unit-tested
 │   ├── enrich.js           # ONE enrichment path (test plan, stale deps, Confluence, load)
 │   ├── twg.js              # Teamwork Graph client (curated GraphQL, 25/page, retries)
 │   ├── site.js             # site baseUrl via serverInfo (no extra scope); webUrl builder
-│   ├── actions.js          # riskiestIssues / blockingIssues / releaseVersion / teamOverload
+│   ├── actions.js          # riskiestIssues / blockingIssues / releaseVersion / teamOverload / suggestOwner
 │   ├── issueContext.js     # dynamicProperties handler: live Ship Score lozenge
 │   ├── resolvers/index.js  # getShipScore (panel backend)
 │   └── frontend/index.jsx  # UI Kit issue panel
