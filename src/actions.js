@@ -720,12 +720,21 @@ async function resolveMemberTypes(accountIds) {
   return { eligible, error: null };
 }
 
-// Verify a 0 open-item count against Jira itself: `assignee = <id>
-// AND statusCategory != Done`, maxResults=1, as the asker. Returns
-// { contradicted, error }: contradicted is true when Jira returns an
-// item where the Teamwork Graph said 0. Only 0-count candidates are
-// checked — a non-zero count is not contradicted by Jira returning an
-// item. Never throws.
+// Count a member's open work against Jira itself: `assignee = <id>
+// AND statusCategory != Done`, maxResults=11, as the asker. Returns
+// { jiraCount, lowerBound, error, statusClass }: jiraCount is the
+// number of open items Jira returned (null when the check failed);
+// lowerBound is true when the count hit the 11 cap — /search/jql has
+// no total, so 11 rows means "at least 11", never "exactly 11". The
+// caller takes max(graph, Jira): a lower Jira count never lowers the
+// graph count (fail toward higher load), a higher one raises it —
+// Ryan Lee live, 8 Dec: the graph said 0, Jira sees 20 open items,
+// so his count becomes "at least 11", over the limit. Never throws.
+//
+// One retry, for network errors, 429 and 5xx only (round 9): the r5.8
+// checkedIds set stopped any retry, so one transient error became a
+// permanent "unverified" and looked systematic. A 400 is not retried
+// — it is a bad query, and retrying it only burns the budget.
 //
 // AccountIds come from the Teamwork Graph, but JQL is still built by
 // string interpolation — validate the id against a safe pattern first
@@ -735,15 +744,40 @@ async function resolveMemberTypes(accountIds) {
 // Anything else fails the check like a failed read: the candidate is
 // kept and the response is flagged incomplete, never guessed.
 const SAFE_ACCOUNT_ID = /^[A-Za-z0-9:._-]+$/;
-async function corroborateZero(accountId) {
+// The corroboration count cap: one page of 11 rows. At the cap the
+// count is a lower bound ("at least 11") and the member is over the
+// 10-item limit — never display "11 open items" as an exact count.
+const CORROBORATION_LIMIT = 11;
+async function corroborateCount(accountId) {
   if (!SAFE_ACCOUNT_ID.test(String(accountId ?? ""))) {
-    return { contradicted: false, error: "invalid accountId" };
+    return { jiraCount: null, lowerBound: false, error: "invalid accountId", statusClass: "invalid-id" };
   }
   const jql = `assignee = "${accountId}" AND statusCategory != Done`;
-  const res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=1&fields=key`);
-  if (!res.ok) return { contradicted: false, error: `Jira search failed (${res.status})` };
-  const json = await res.json();
-  return { contradicted: (json.issues || []).length > 0, error: null };
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try {
+      res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=${CORROBORATION_LIMIT}&fields=key`);
+    } catch (e) {
+      // A network throw is retried once, then reported as a
+      // network-class check error.
+      if (attempt === 0) continue;
+      return { jiraCount: null, lowerBound: false, error: "Jira search failed (network error)", statusClass: "network" };
+    }
+    if (!res.ok) {
+      const statusClass = res.status === 429 ? "429" : res.status >= 500 ? "5xx" : res.status >= 400 ? "4xx" : `http-${res.status}`;
+      if (attempt === 0 && (res.status === 429 || res.status >= 500)) continue;
+      return { jiraCount: null, lowerBound: false, error: `Jira search failed (${res.status})`, statusClass };
+    }
+    let json;
+    try {
+      json = await res.json();
+    } catch (e) {
+      if (attempt === 0) continue;
+      return { jiraCount: null, lowerBound: false, error: "Jira search failed (unreadable response)", statusClass: "network" };
+    }
+    const n = (json.issues || []).length;
+    return { jiraCount: n, lowerBound: n >= CORROBORATION_LIMIT, error: null, statusClass: null };
+  }
 }
 
 // Ordered candidate teams for suggest-owner, each with the source label
@@ -776,6 +810,23 @@ function suggestTeamQueue({ askedTeam, reporterTeams, askerTeams, sharedTeams, s
   }
   return queue.slice(0, 3);
 }
+
+// One pre-rendered candidate line: name, final count, and — when the
+// Jira check changed the story — why. A corrected count carries the
+// split wording (round 9): "Teamwork Graph showed M; Jira shows N".
+// A failed check keeps the graph count (the best estimate) but flags
+// it: "check failed; workload unverified". An unreadable workload
+// carries no count at all. The line is built from the row's FINAL
+// fields, so callers rebuild it after corroboration changes a count —
+// never hand-edit a line built from a stale count.
+const candidateLine = (r) => {
+  if (r.unreadable) return `${r.name} — workload could not be read`;
+  const count = `${r.lowerBound ? "at least " : ""}${r.openCount} open item${r.openCount === 1 ? "" : "s"}`;
+  const over = r.overLimit ? " (over the 10-item limit)" : "";
+  const corrected = r.corrected ? ` (Teamwork Graph showed ${r.twgCount}; Jira shows ${r.jiraLowerBound ? "at least " : ""}${r.jiraCount})` : "";
+  const failed = r.checkFailed ? " — check failed; workload unverified" : "";
+  return `${r.name} — ${count}${over}${corrected}${failed}`;
+};
 
 // Action 5: who should own this unowned issue?
 // A GET SUGGESTION, not an assignment: it never assigns anyone, needs
@@ -1060,7 +1111,9 @@ export async function suggestOwner(payload) {
     if (error) {
       failedReads += 1;
       consecutiveFailures += 1;
-      rows.push({ name, accountId: m.accountId, openCount: null, lowerBound: false, unreadable: true, unverified: false, overLimit: false, link: name, line: `${name} — workload could not be read` });
+      const row = { name, accountId: m.accountId, openCount: null, twgCount: null, jiraCount: null, lowerBound: false, jiraLowerBound: false, corrected: false, checkFailed: false, unreadable: true, overLimit: false, link: name };
+      row.line = candidateLine(row);
+      rows.push(row);
       // Circuit breaker (round 7): after 2 consecutive failures, stop
       // reading the rest — during an outage every further read fails
       // the same way. The note says how many members were not checked,
@@ -1073,17 +1126,25 @@ export async function suggestOwner(payload) {
       continue;
     }
     consecutiveFailures = 0;
-    rows.push({
+    const row = {
       name,
       accountId: m.accountId,
+      // openCount is the graph count for now; corroboration below can
+      // only raise it (max(graph, Jira)), never lower it. twgCount
+      // keeps the original graph count for the correction wording.
       openCount: count,
+      twgCount: count,
+      jiraCount: null,
       lowerBound,
+      jiraLowerBound: false,
+      corrected: false,
+      checkFailed: false,
       unreadable: false,
-      unverified: false,
       overLimit: count > OVERLOAD_LIMIT,
       link: name,
-      line: `${name} — ${lowerBound ? `at least ${count}` : count} open items${count > OVERLOAD_LIMIT ? " (over the 10-item limit)" : ""}`,
-    });
+    };
+    row.line = candidateLine(row);
+    rows.push(row);
   }
   // Readable members first, lightest load first; ties break by name,
   // then accountId, so the same data always suggests the same person.
@@ -1095,102 +1156,95 @@ export async function suggestOwner(payload) {
   const byLoad = (a, b) => (a.openCount ?? Infinity) - (b.openCount ?? Infinity) || String(a.name).localeCompare(String(b.name)) || String(a.accountId).localeCompare(String(b.accountId));
   rows.sort(byLoad);
 
-  // A 0 from the Teamwork Graph can be a read that came back empty
-  // with no error (the trap twg.js documents), not a genuinely empty
-  // workload — and five candidates at 0 is exactly the shape that trap
-  // produces. Before shipping the headline, verify each 0-count
-  // candidate that would be suggested against Jira itself
-  // (assignee = <id> AND statusCategory != Done, maxResults=1, as the
-  // asker): if Jira returns an item where the graph said 0, the
-  // candidate is dropped and the next one is tried. A non-zero count
-  // needs no check — Jira returning an item does not contradict it. A
-  // failed check keeps the candidate and flags the response incomplete
-  // instead of guessing.
+  // Corroborate EVERY displayed candidate against Jira (round 9):
+  // the ranking among non-zeros used to rely on the graph alone, so
+  // Jennifer's "3" could really be 6 and rank below Emma. One
+  // parallel pass per round over the displayed five (five
+  // maxResults=11 queries run in parallel — they cost little);
+  // repeat while a count change promotes a new uncorroborated member
+  // into the displayed five. The loop always terminates: every pass
+  // checks at least one new id, and there are only as many members
+  // as the roster holds.
   //
-  // Two sets track what the checks below establish, so the tie wording
-  // can count only verified counts (round 8): checkedIds is every id
-  // corroborateZero was called for (a failed check is never retried);
-  // verifiedZeroIds is the subset whose 0 came back clean. A 0 that
-  // was never corroborated must not inflate a tie — Cassi proved a
-  // TWG 0 can be false.
+  // A member whose Jira count exceeds the graph count is NOT dropped
+  // any more (the r5.6–r5.8 behaviour) — it ranks with max(graph,
+  // Jira): Cassi ranks with her real load instead of being "skipped",
+  // and Ryan (Jira 20, capped at 11) ranks as "at least 11", over
+  // the limit. A lower Jira count never lowers the graph count —
+  // fail toward higher load. A failed check keeps the candidate at
+  // its graph count and flags the response incomplete.
+  //
+  // Two sets track what the checks establish, so the tie wording can
+  // count only verified counts (round 8): checkedIds is every id
+  // corroborateCount was called for; verifiedIds is the subset whose
+  // check ran clean. A count that was never corroborated must not
+  // inflate a tie — Cassi proved a graph 0 can be false, and round 9
+  // proved the same for non-zero counts.
   let incomplete = failedReads > 0 || Boolean(selfRow.incomplete);
   let corroborationFailed = false;
+  let correctedCount = 0;
+  let contradicted = 0;
+  let checkErrors = 0;
+  const errorClasses = {};
   const checkedIds = new Set();
-  const verifiedZeroIds = new Set();
-  for (const row of rows.filter((r) => !r.unreadable && !r.overLimit)) {
-    if (row.openCount !== 0) break;
-    checkedIds.add(row.accountId);
-    const check = await corroborateZero(row.accountId);
-    if (check.error) {
-      pushNote(notes, `${row.name}'s workload could not be corroborated against Jira (${check.error}); the suggestion may be incomplete`);
-      incomplete = true;
-      corroborationFailed = true;
-      break;
-    }
-    if (!check.contradicted) {
-      verifiedZeroIds.add(row.accountId);
-      break;
-    }
-    row.unverified = true;
-    row.openCount = null;
-    row.line = `${row.name} — workload could not be verified`;
-    pushNote(notes, `${row.name} was skipped: Jira shows open work the Teamwork Graph missed`);
-  }
-
-  // Round 8 (the corroboration hole): the loop above stops at the
-  // first clean 0 — the suggested candidate — so the other displayed
-  // 0s were never checked, and "tied at 0 with N others" rested on
-  // the same uncorroborated zeros Cassi proved can be false. Now
-  // corroborate EVERY displayed 0-count candidate concurrently (five
-  // maxResults=1 queries run in parallel — they cost little), flip
-  // contradicted ones with the same re-sort, and repeat while a flip
-  // promotes a new uncorroborated 0 into the displayed five. A failed
-  // check keeps the candidate and flags the response incomplete,
-  // exactly as the sequential loop does. Displayed means the top 5
-  // after the sort — the rows the agent actually shows.
+  const verifiedIds = new Set();
   for (;;) {
     rows.sort(byLoad);
-    const pending = rows.slice(0, 5).filter((r) => !r.unreadable && !r.overLimit && r.openCount === 0 && !checkedIds.has(r.accountId));
+    const pending = rows.slice(0, 5).filter((r) => !r.unreadable && !checkedIds.has(r.accountId));
     if (pending.length === 0) break;
-    const results = await Promise.all(pending.map(async (row) => ({ row, check: await corroborateZero(row.accountId) })));
-    let flipped = false;
+    const results = await Promise.all(pending.map(async (row) => ({ row, check: await corroborateCount(row.accountId) })));
+    let changed = false;
     for (const { row, check } of results) {
       checkedIds.add(row.accountId);
       if (check.error) {
+        row.checkFailed = true;
+        checkErrors += 1;
+        errorClasses[check.statusClass] = (errorClasses[check.statusClass] || 0) + 1;
         pushNote(notes, `${row.name}'s workload could not be corroborated against Jira (${check.error}); the suggestion may be incomplete`);
         incomplete = true;
         corroborationFailed = true;
         continue;
       }
-      if (!check.contradicted) {
-        verifiedZeroIds.add(row.accountId);
-        continue;
+      verifiedIds.add(row.accountId);
+      row.jiraCount = check.jiraCount;
+      if (check.jiraCount > row.openCount) {
+        // Jira found more open work than the graph reported — the
+        // graph under-reported, the same shape Cassi proved live and
+        // Ryan proved again on 8 Dec. Keep the HIGHER count (max),
+        // never replace blindly: a lower Jira count must not lower
+        // the graph count.
+        row.openCount = check.jiraCount;
+        row.corrected = true;
+        row.jiraLowerBound = check.lowerBound;
+        row.lowerBound = row.lowerBound || check.lowerBound;
+        contradicted += 1;
+        correctedCount += 1;
+        pushNote(notes, `${row.name}: Teamwork Graph showed ${row.twgCount}; Jira shows ${check.lowerBound ? "at least " : ""}${check.jiraCount} open item${check.jiraCount === 1 ? "" : "s"}`);
+        changed = true;
       }
-      row.unverified = true;
-      row.openCount = null;
-      row.line = `${row.name} — workload could not be verified`;
-      pushNote(notes, `${row.name} was skipped: Jira shows open work the Teamwork Graph missed`);
-      flipped = true;
     }
-    if (!flipped) break;
-    // A flip re-sorts the row last, which can promote a new
-    // uncorroborated 0 into the displayed five — loop and check it.
-    // The loop always terminates: every pass checks at least one new
-    // id, and there are only as many members as the roster holds.
+    if (!changed) break;
+    // A count change re-sorts, which can promote a new uncorroborated
+    // member into the displayed five — loop and check it.
   }
 
-  // Re-sort after the flips above: corroboration changes a 0 to null,
-  // which moves that row last — without this, the flipped member keeps
-  // the top-5 slot its old 0 earned and pushes a real candidate out of
-  // the displayed list. Live 8 Dec (round 8): Cassi flipped, Max (0
-  // items) was cut from the displayed candidates while Cassi's
-  // "workload could not be verified" row took her place — the
-  // suggestion itself comes from underLimit below and was unaffected,
-  // only the displayed list was wrong. The skip stays disclosed in
-  // notes either way.
+  // Recompute EVERYTHING from the final counts, in order (round 9 —
+  // the r5.7 bug was a stale order surviving a late change, and a
+  // count replacement is the same class of risk): re-sort, then
+  // overLimit, then the suggestion, then the tie wording. A member
+  // who jumps from 0 to 12 must leave underLimit BEFORE the
+  // suggestion is chosen. Lines are rebuilt here too: a line built
+  // from a pre-corroboration count would show the wrong number.
   rows.sort(byLoad);
+  for (const r of rows) {
+    if (!r.unreadable) r.overLimit = r.openCount > OVERLOAD_LIMIT;
+    r.line = candidateLine(r);
+  }
 
-  const readable = rows.filter((r) => !r.unreadable && !r.unverified);
+  // A contradicted member is readable with its real count — it is
+  // not dropped any more (round 9). Only a workload the graph could
+  // not read at all is unreadable.
+  const readable = rows.filter((r) => !r.unreadable);
   const underLimit = readable.filter((r) => !r.overLimit);
   const candidates = rows.slice(0, 5);
 
@@ -1201,14 +1255,13 @@ export async function suggestOwner(payload) {
   // deterministic (alphabetical, see the sort above), but the
   // suggestion line must say so instead of presenting an arbitrary
   // first pick as uniquely lowest. Ties count only among VERIFIED
-  // counts (round 8): a 0 that was never corroborated must not
-  // inflate the tie — Cassi proved a TWG 0 can be false. Non-zero
-  // counts need no check (Jira returning an item does not contradict
-  // them); a 0 counts only if corroborateZero ran clean for it. And
-  // when the suggestion's own 0 was never verified (its check failed),
-  // there is no tie to claim at all — the headline already discloses
-  // the verification gap.
-  const isVerifiedCount = (r) => r.openCount !== 0 || verifiedZeroIds.has(r.accountId);
+  // counts (round 8): a count that was never corroborated must not
+  // inflate the tie — Cassi proved a graph 0 can be false, and round
+  // 9 proved the same for non-zero counts. When the suggestion's own
+  // count was never verified (its check failed), there is no tie to
+  // claim at all — the headline already discloses the verification
+  // gap.
+  const isVerifiedCount = (r) => verifiedIds.has(r.accountId);
   const tiedAtLowest = suggestion && isVerifiedCount(suggestion)
     ? underLimit.filter((r) => r.openCount === suggestion.openCount && isVerifiedCount(r)).length - 1
     : 0;
@@ -1217,30 +1270,35 @@ export async function suggestOwner(payload) {
     accountId: suggestion.accountId,
     openCount: suggestion.openCount,
     lowerBound: suggestion.lowerBound,
+    corrected: suggestion.corrected,
+    jiraCount: suggestion.jiraCount,
     tiedAtLowest,
     link: suggestion.name,
-    line: `${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items — lowest current load${tiedAtLowest > 0 ? ` (tied at ${suggestion.openCount} with ${tiedAtLowest} other${tiedAtLowest > 1 ? "s" : ""})` : ""}`,
+    line: `${candidateLine(suggestion)} — lowest current load${tiedAtLowest > 0 ? ` (tied at ${suggestion.openCount} with ${tiedAtLowest} other${tiedAtLowest > 1 ? "s" : ""})` : ""}`,
   } : null;
 
   // No suggestion when nobody is under the limit — but the lowest count
   // is still listed (in `candidates`, marked overLimit) so the agent can
-  // show the context instead of inventing another person. When the only
-  // under-limit candidates were dropped because Jira contradicted their
-  // 0, the honest headline is the verification failure, not "nobody
-  // under the limit" — those members might be under the limit, the
-  // graph just could not prove it.
+  // show the context instead of inventing another person. When the
+  // under-limit set is empty AND some displayed count could not be
+  // verified (a check failed), the honest headline is the verification
+  // failure, not "nobody under the limit" — a failed check means a
+  // member's graph count might be wrong, so the limit claim itself is
+  // unverified.
   // Verification failures belong in the HEADLINE, not only in notes
-  // (round 7): the agent drops notes. The corroboration flag only ever
-  // co-occurs with a suggestion — the check loop breaks on its first
-  // error, keeping that candidate — so it is attached to the suggestion
-  // headline only. There is no bulk flag any more: a failed bulk call
-  // now returns "no suggestion" before any candidate is picked (round
-  // 8 — a headline warning did not stop a bot being THE suggestion),
-  // so a suggestion can only ever name a verified member.
+  // (round 7): the agent drops notes. There is no bulk flag any more:
+  // a failed bulk call now returns "no suggestion" before any candidate
+  // is picked (round 8 — a headline warning did not stop a bot being
+  // THE suggestion), so a suggestion can only ever name a verified
+  // member. Corrections belong in the headline too (round 9): once the
+  // wording is split, "Jira corrected N counts the graph
+  // under-reported" is a feature — "ShipGuard caught the Teamwork
+  // Graph under-reporting" — not a bug to hide in notes.
   const verifyFlags = [
     corroborationFailed ? "could not verify the workload against Jira" : null,
   ].filter(Boolean);
   const verifyClause = verifyFlags.length > 0 ? `; ${verifyFlags.join("; ")}` : "";
+  const correctionClause = correctedCount > 0 ? `; Jira corrected ${correctedCount} count${correctedCount > 1 ? "s" : ""} the Teamwork Graph under-reported` : "";
   // A team was skipped as deterministically unusable (no eligible
   // members after the bot/inactive filter) — disclose it, so the
   // suggestion is not read as coming from the first team tried.
@@ -1256,17 +1314,21 @@ export async function suggestOwner(payload) {
     reporter: teamsConsidered > 1 ? `the reporter's team, 1 of ${teamsConsidered} teams` : "the reporter's team",
     asker: "your team; the reporter has no visible team",
   }[teamSource];
-  const unverifiedCount = rows.filter((r) => r.unverified).length;
+  const unverifiedCount = rows.filter((r) => r.checkFailed).length;
   const headline = suggestion
-    ? `Suggested owner for ${key}: ${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items, lowest current load on ${team.name} (${sourceLabel}; ${readable.length} members checked${skippedClause}${verifyClause}). ${visibility}${incompleteClause}${hintClause}`
+    ? `Suggested owner for ${key}: ${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open item${suggestion.openCount === 1 ? "" : "s"}, lowest current load on ${team.name} (${sourceLabel}; ${readable.length} members checked${skippedClause}${verifyClause}${correctionClause}). ${visibility}${incompleteClause}${hintClause}`
     : unverifiedCount > 0 && underLimit.length === 0
       ? `The lowest-load members on ${team.name} could not be verified against Jira, so no owner can be suggested. ${visibility}${incompleteClause}`
       : lowest
-        ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open items (over the limit), so no suggestion. ${visibility}${incompleteClause}`
+        ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open item${lowest.openCount === 1 ? "" : "s"} (over the limit), so no suggestion. ${visibility}${incompleteClause}`
         : `Every member's workload on ${team.name} could not be read, so no owner can be suggested. ${visibility}${incompleteClause}`;
 
   // No per-member names or account IDs in logs (PRIVACY.md: no personal
-  // data retention) — counts and flags only, as in team-overload.
-  log("suggest-owner", { ms: Date.now() - t0, key, team: team.name, suggested: Boolean(suggestion), candidates: candidates.length, failedReads, skippedTeams: triedUnusable.length, notes: notes.length });
+  // data retention) — counts and flags only, as in team-overload. The
+  // corroboration counters are what the Ryan round cost: the log could
+  // not say whether a 0 was contradicted or its check had failed, so
+  // both are counted here, plus the HTTP status classes of the failed
+  // checks (429 / 5xx / 4xx / network / invalid-id).
+  log("suggest-owner", { ms: Date.now() - t0, key, team: team.name, suggested: Boolean(suggestion), candidates: candidates.length, failedReads, skippedTeams: triedUnusable.length, contradicted, checkErrors, errorClasses, notes: notes.length });
   return { ...base, headline, team: team.name, teamSource, teamsConsidered, suggestion: suggestionOut, candidates, incomplete, notes };
 }

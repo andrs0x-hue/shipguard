@@ -66,13 +66,26 @@ let twgTeamsPageFails = false;
 // claims a second page exists, which errors. Lets a test drive the
 // "roster empty after the filter on a partial list" headline (round 8).
 let twgMembersPageFails = false;
-// Zero-count corroboration fixture: accountIds whose Jira check returns an
-// open item (the graph's 0 was wrong), and a global failure flag.
-// twgCorroborationChecked records every id the corroboration branch was
-// actually asked about, so tests can prove every displayed candidate was
-// checked (round 8) — and that a rejected id never reached JQL at all.
+// Corroboration fixture: the Jira count behind `assignee = "<id>" AND
+// statusCategory != Done`, maxResults=11. twgCorroborationCounts maps an
+// accountId to the number of open items Jira returns (the graph count
+// is raised to max(graph, Jira)); twgCorroborationContradicts is the
+// old boolean form (1 item) and still works. The fake honours the
+// maxResults in the URL, so a Jira count above the cap comes back as
+// exactly 11 rows — "at least 11", never the true count.
+// twgCorroborationFailOnce maps an id to an HTTP status the FIRST call
+// returns (the retry test: 500/429 are retried once, 400 is not);
+// twgCorroborationCalls counts calls per id so tests can prove the
+// retry happened (or did not). twgCorroborationFails fails every call
+// with 500. twgCorroborationChecked records every id the corroboration
+// branch was actually asked about, so tests can prove every displayed
+// candidate was checked (round 8) — and that a rejected id never
+// reached JQL at all.
 let twgCorroborationContradicts = new Set();
+let twgCorroborationCounts = {};
 let twgCorroborationFails = false;
+let twgCorroborationFailOnce = {};
+let twgCorroborationCalls = new Map();
 let twgCorroborationChecked = new Set();
 
 // A clean, shippable search row: In Progress, owned, test plan, fresh.
@@ -219,16 +232,29 @@ const fakeRequestJira = async (url) => {
   if (u.includes('/remotelink')) return { ok: true, json: async () => [] };
   if (d.includes('parent = ')) return { ok: true, json: async () => ({ issues: [] }) };
   if (u.includes('search/jql')) {
-    // Zero-count corroboration: `assignee = "<id>" AND statusCategory !=
-    // Done`, maxResults=1. The fake answers [] (verified 0) unless the
-    // accountId is in the contradicts set (Jira has an open item the
-    // graph missed) or the global failure flag is set.
+    // Corroboration: `assignee = "<id>" AND statusCategory != Done`,
+    // maxResults=11. The fake answers the configured Jira count
+    // (capped at maxResults), 0 by default — the graph count stands
+    // unless Jira says more.
     const corroborated = d.match(/assignee = "([^"]+)"/);
     if (corroborated) {
-      twgCorroborationChecked.add(corroborated[1]);
+      const id = corroborated[1];
+      twgCorroborationChecked.add(id);
+      twgCorroborationCalls.set(id, (twgCorroborationCalls.get(id) || 0) + 1);
+      if (twgCorroborationFailOnce[id]) {
+        // One-shot: the entry is consumed, so the code's retry (500 /
+        // 429) succeeds on the second call and a 400 stays failed.
+        // The trigger is the entry itself, never the absolute call
+        // count — that count accumulates across tests.
+        const status = twgCorroborationFailOnce[id];
+        delete twgCorroborationFailOnce[id];
+        return { ok: false, status, json: async () => ({}) };
+      }
       if (twgCorroborationFails) return { ok: false, status: 500, json: async () => ({}) };
-      if (twgCorroborationContradicts.has(corroborated[1])) return { ok: true, json: async () => ({ issues: [searchIssue('W-0')] }) };
-      return { ok: true, json: async () => ({ issues: [] }) };
+      const jiraCount = twgCorroborationCounts[id] ?? (twgCorroborationContradicts.has(id) ? 1 : 0);
+      const maxResults = parseInt((u.match(/maxResults=(\d+)/) || [])[1] || '1', 10) || 1;
+      const n = Math.min(jiraCount, maxResults);
+      return { ok: true, json: async () => ({ issues: Array.from({ length: n }, (_, i) => searchIssue(`W-${i}`)) }) };
     }
     if (d.includes('assignee is EMPTY')) {
       return { ok: true, json: async () => ({ issues: [searchIssue('UN-1', { assignee: null })] }) };
@@ -985,10 +1011,13 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
-  it('a contradicted 0 is dropped and the next candidate is suggested', async () => {
-    // Round 6: a 0 from the graph can be an empty read, not an empty
-    // workload. Jira returning an item where the graph said 0 drops
-    // the candidate; the next under-limit member is suggested instead.
+  it('a contradicted 0 ranks with its real Jira count instead of being dropped', async () => {
+    // Round 9: a 0 from the graph can be an empty read, not an empty
+    // workload. Jira returning an item where the graph said 0 used to
+    // DROP the candidate (r5.6–r5.8); now it ranks with max(graph,
+    // Jira) — Bo is still the lowest, at his real count of 1, and the
+    // correction is disclosed in the note, the row line and the
+    // headline, not hidden as a "skip".
     twgMembers = [
       { accountId: 'm-1', name: 'Ana' },
       { accountId: 'm-2', name: 'Bo' },
@@ -999,12 +1028,17 @@ describe('suggestOwner (Dec 8)', () => {
     twgCorroborationContradicts = new Set(['m-2']);
     try {
       const r = await ask('MOBL-70');
-      assert.equal(r.suggestion.name, 'Cy');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion.openCount, 1);
+      assert.equal(r.suggestion.corrected, true);
+      assert.equal(r.suggestion.jiraCount, 1);
+      assert.equal(r.suggestion.line, 'Bo — 1 open item (Teamwork Graph showed 0; Jira shows 1) — lowest current load');
       const bo = r.candidates.find((c) => c.name === 'Bo');
-      assert.equal(bo.openCount, null);
-      assert.equal(bo.unverified, true);
-      assert.equal(bo.line, 'Bo — workload could not be verified');
-      assert.match(r.notes.join(' '), /Bo was skipped: Jira shows open work the Teamwork Graph missed/);
+      assert.equal(bo.openCount, 1);
+      assert.equal(bo.corrected, true);
+      assert.equal(bo.line, 'Bo — 1 open item (Teamwork Graph showed 0; Jira shows 1)');
+      assert.match(r.notes.join(' '), /Bo: Teamwork Graph showed 0; Jira shows 1 open item/);
+      assert.match(r.headline, /Jira corrected 1 count the Teamwork Graph under-reported/);
     } finally {
       twgCorroborationContradicts = new Set();
       resetMembers();
@@ -1052,16 +1086,17 @@ describe('suggestOwner (Dec 8)', () => {
     assert.equal(bulk.failed, false);
   });
 
-  it('a corroboration flip re-sorts the candidates: the flipped member drops out, the next real candidate drops in', async () => {
-    // Round 8, live 8 Dec: Mobile Backend, 7 members, Cassi's 0 was
-    // contradicted by Jira and flipped to null — but candidates were
-    // sliced from the pre-flip order, so Cassi kept a top-5 slot and
-    // Max (0 items, legitimately 0 after MOBL-70 was unassigned) was
-    // cut from the displayed list. The suggestion itself (from
-    // underLimit) was unaffected; only the displayed list was wrong.
-    // The bot stays eligible here on purpose: its bulk record is
-    // atlassian+active, so the filter cannot see it — that premise is
-    // pinned by the test above, not this one.
+  it('a corroboration flip re-sorts the candidates: the corrected member ranks down, the next real candidate drops in', async () => {
+    // Round 8, live 8 Dec, re-shaped by round 9: Mobile Backend, 7
+    // members, Cassi's 0 was contradicted by Jira. Under r5.8 she was
+    // dropped as unverified and kept a top-5 slot while Max (0 items,
+    // legitimately 0 after MOBL-70 was unassigned) was cut from the
+    // displayed list. Now she ranks with her real count (1), which
+    // puts her 6th — out of the displayed five by rank, not by
+    // exclusion — and Max is in. The bot stays eligible here on
+    // purpose: its bulk record is atlassian+active, so the filter
+    // cannot see it — that premise is pinned by the test above, not
+    // this one.
     twgMembers = [
       { accountId: 'm-1', name: 'Andre Andrs' },
       { accountId: 'm-2', name: 'Max Taylor' },
@@ -1078,22 +1113,24 @@ describe('suggestOwner (Dec 8)', () => {
       assert.equal(r.suggestion.name, 'config-fy26-bot');
       assert.equal(r.candidates.find((c) => c.name === 'Max Taylor')?.openCount, 0);
       assert.equal(r.candidates.find((c) => c.name === 'Cassi Owens'), undefined);
-      assert.match(r.headline, /6 members checked/);
-      assert.match(r.notes.join(' '), /Cassi Owens was skipped: Jira shows open work the Teamwork Graph missed/);
+      assert.match(r.headline, /7 members checked/);
+      assert.match(r.headline, /Jira corrected 1 count the Teamwork Graph under-reported/);
+      assert.match(r.notes.join(' '), /Cassi Owens: Teamwork Graph showed 0; Jira shows 1 open item/);
     } finally {
       twgCorroborationContradicts = new Set();
       resetMembers();
     }
   });
 
-  it('every displayed 0 is corroborated: a second false zero flips and the tie recomputes from the verified set', async () => {
-    // Round 8 (the corroboration hole): the old loop stopped at the
-    // first clean 0 — the suggested candidate — so the other displayed
-    // 0s were never checked, and "tied at 0 with 4 others" rested on
-    // the same uncorroborated zeros Cassi proved can be false. Here
-    // Cassi AND Emma both read 0 in the graph but Jira contradicts
-    // both: Emma must flip out of the displayed list too, and the tie
-    // must count only the verified 0s.
+  it('every displayed 0 is corroborated: a second false zero ranks at 1 and the tie recomputes from the verified set', async () => {
+    // Round 8 (the corroboration hole), re-shaped by round 9: the old
+    // loop stopped at the first clean 0 — the suggested candidate —
+    // so the other displayed 0s were never checked, and "tied at 0
+    // with 4 others" rested on the same uncorroborated zeros Cassi
+    // proved can be false. Here Cassi AND Emma both read 0 in the
+    // graph but Jira contradicts both: both rank at their real count
+    // (1). Emma drops out of the displayed five (6th, behind Cassi
+    // alphabetically); Cassi stays in at 1; Max stays in at 0.
     twgMembers = [
       { accountId: 'm-1', name: 'Andre Andrs' },
       { accountId: 'm-2', name: 'Max Taylor' },
@@ -1112,23 +1149,27 @@ describe('suggestOwner (Dec 8)', () => {
       // atlassian+active, so the filter cannot see it — pinned by the
       // premise test above, not this one.
       assert.equal(r.suggestion.name, 'config-fy26-bot');
-      // Emma flipped out of the displayed list (the hole: the old code
-      // never checked her); Cassi stays out; Max stays in.
+      // Emma ranks at 1 and drops out of the displayed list (the
+      // hole: the old code never checked her); Cassi ranks at 1 too
+      // and stays in as the 5th displayed row; Max stays in at 0.
       assert.equal(r.candidates.find((c) => c.name === 'Emma Paris'), undefined);
-      assert.equal(r.candidates.find((c) => c.name === 'Cassi Owens'), undefined);
+      assert.equal(r.candidates.find((c) => c.name === 'Cassi Owens')?.openCount, 1);
+      assert.equal(r.candidates.find((c) => c.name === 'Cassi Owens')?.corrected, true);
       assert.equal(r.candidates.find((c) => c.name === 'Max Taylor')?.openCount, 0);
-      assert.match(r.headline, /5 members checked/);
+      assert.match(r.headline, /7 members checked/);
+      assert.match(r.headline, /Jira corrected 2 counts the Teamwork Graph under-reported/);
       // The tie counts only verified 0s: config + Jennifer + Kevin +
       // Max = 4 verified at 0, so "tied at 0 with 3 others" — not 5.
       assert.equal(r.suggestion.tiedAtLowest, 3);
       assert.match(r.suggestion.line, /tied at 0 with 3 others/);
       // And every displayed 0 was actually checked, not just the first:
-      // the sequential loop checked Cassi + config, the parallel pass
-      // checked Emma, Jennifer, Kevin and Max.
+      // the first pass checked config, Emma, Jennifer, Kevin and Max;
+      // the second pass checked Cassi after her correction promoted
+      // her into the displayed five.
       for (const id of ['m-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7']) {
         assert.ok(twgCorroborationChecked.has(id), `expected ${id} to be corroborated`);
       }
-      assert.match(r.notes.join(' '), /Emma Paris was skipped: Jira shows open work the Teamwork Graph missed/);
+      assert.match(r.notes.join(' '), /Emma Paris: Teamwork Graph showed 0; Jira shows 1 open item/);
     } finally {
       twgCorroborationContradicts = new Set();
       twgCorroborationChecked.clear();
@@ -1136,15 +1177,252 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
-  it('all 0-count candidates contradicted: no suggestion, honest headline', async () => {
+  it('all 0-count candidates contradicted: both rank at 1 and the lowest is still suggested', async () => {
+    // Round 9: the old headline ("the lowest-load members could not
+    // be verified, so no owner can be suggested") belonged to the
+    // drop-on-contradiction world. Now a contradicted 0 ranks with
+    // its real Jira count: Ana and Bo are both at 1, Ana wins the
+    // alphabetical tie-break, and the correction is disclosed.
     twgCounts = { 'm-1': 0, 'm-2': 0 };
     twgCorroborationContradicts = new Set(['m-1', 'm-2']);
     try {
       const r = await ask('MOBL-70');
-      assert.equal(r.suggestion, null);
-      assert.match(r.headline, /The lowest-load members on Team Pulse could not be verified against Jira, so no owner can be suggested\./);
+      assert.equal(r.suggestion.name, 'Ana');
+      assert.equal(r.suggestion.openCount, 1);
+      assert.equal(r.suggestion.tiedAtLowest, 1);
+      assert.match(r.suggestion.line, /tied at 1 with 1 other/);
+      assert.match(r.headline, /Jira corrected 2 counts the Teamwork Graph under-reported/);
     } finally {
       twgCorroborationContradicts = new Set();
+      resetMembers();
+    }
+  });
+
+  it('a lower Jira count never lowers the graph count: max(graph, Jira)', async () => {
+    // Round 9: fail toward higher load. Jira returning fewer items
+    // than the graph reported is not a correction — the graph count
+    // stands, and no correction is disclosed.
+    fourMembers();
+    twgCorroborationCounts = { 'm-2': 1 };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion.openCount, 3);
+      assert.equal(r.suggestion.corrected, false);
+      assert.equal(r.suggestion.jiraCount, 1);
+      assert.equal(r.suggestion.line, 'Bo — 3 open items — lowest current load');
+      assert.doesNotMatch(r.headline, /Jira corrected/);
+      assert.doesNotMatch(r.notes.join(' '), /Teamwork Graph showed/);
+    } finally {
+      twgCorroborationCounts = {};
+      resetMembers();
+    }
+  });
+
+  it('Release Squad live shape: a 0 contradicted past the cap leaves underLimit and the next member is suggested', async () => {
+    // Round 9, live 8 Dec: Ryan Lee read 0 in the graph, but Jira
+    // sees 20 open items for him — with the maxResults=11 cap his
+    // count becomes "at least 11", over the limit, so he leaves
+    // underLimit and Jennifer (3) is suggested. The re-sort,
+    // overLimit, suggestion and tie are all recomputed from the
+    // final counts: a stale order here would still suggest Ryan.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Andre Andrs' },
+      { accountId: 'm-2', name: 'Kevin Campbell' },
+      { accountId: 'm-3', name: 'Emma Paris' },
+      { accountId: 'm-4', name: 'Jennifer Evans' },
+      { accountId: 'm-5', name: 'Ryan Lee' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 8, 'm-3': 5, 'm-4': 3, 'm-5': 0 };
+    twgCorroborationCounts = { 'm-5': 20 };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Jennifer Evans');
+      assert.equal(r.suggestion.openCount, 3);
+      assert.equal(r.suggestion.tiedAtLowest, 0);
+      const ryan = r.candidates.find((c) => c.name === 'Ryan Lee');
+      assert.equal(ryan.openCount, 11);
+      assert.equal(ryan.lowerBound, true);
+      assert.equal(ryan.overLimit, true);
+      assert.equal(ryan.corrected, true);
+      assert.equal(ryan.line, 'Ryan Lee — at least 11 open items (over the 10-item limit) (Teamwork Graph showed 0; Jira shows at least 11)');
+      assert.match(r.notes.join(' '), /Ryan Lee: Teamwork Graph showed 0; Jira shows at least 11 open items/);
+      assert.match(r.headline, /Jira corrected 1 count the Teamwork Graph under-reported/);
+      assert.match(r.headline, /5 members checked/);
+      // Never display "11 open items" as an exact count.
+      assert.doesNotMatch(r.headline, /11 open items, lowest/);
+      assert.doesNotMatch(ryan.line, /— 11 open items/);
+    } finally {
+      twgCorroborationCounts = {};
+      resetMembers();
+    }
+  });
+
+  it('a non-zero count is corroborated too: a 3 contradicted to 6 re-ranks below a 5', async () => {
+    // Round 9: ranking among non-zeros used to rely on the graph
+    // alone, so Jennifer's "3" could really be 6 and rank below
+    // Emma. Now every displayed candidate is checked: Jennifer's
+    // Jira count is 6, Emma's stays 5, and Emma is suggested.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Andre Andrs' },
+      { accountId: 'm-2', name: 'Kevin Campbell' },
+      { accountId: 'm-3', name: 'Emma Paris' },
+      { accountId: 'm-4', name: 'Jennifer Evans' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 8, 'm-3': 5, 'm-4': 3 };
+    twgCorroborationCounts = { 'm-4': 6 };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Emma Paris');
+      assert.equal(r.suggestion.openCount, 5);
+      const jennifer = r.candidates.find((c) => c.name === 'Jennifer Evans');
+      assert.equal(jennifer.openCount, 6);
+      assert.equal(jennifer.corrected, true);
+      assert.equal(jennifer.line, 'Jennifer Evans — 6 open items (Teamwork Graph showed 3; Jira shows 6)');
+      assert.match(r.notes.join(' '), /Jennifer Evans: Teamwork Graph showed 3; Jira shows 6 open items/);
+    } finally {
+      twgCorroborationCounts = {};
+      resetMembers();
+    }
+  });
+
+  it('the split wording: a contradiction line and a check-failed line are distinguishable', async () => {
+    // Round 9: "Teamwork Graph showed 0; Jira shows N open" versus
+    // "check failed; workload unverified" must read as two different
+    // facts, in the notes and in the rows — not one vague "could not
+    // be verified". Bo is contradicted (0 → 1); Cy's check fails
+    // with a 400 (not retried), so his graph count stays, flagged.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-3', name: 'Cy' },
+      { accountId: 'm-4', name: 'Di' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 0, 'm-3': 8, 'm-4': 15 };
+    twgCorroborationContradicts = new Set(['m-2']);
+    twgCorroborationFailOnce = { 'm-3': 400 };
+    // The call counter accumulates across tests, so the retry
+    // assertion is a delta, not an absolute count.
+    const callsBefore = twgCorroborationCalls.get('m-3') || 0;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion.openCount, 1);
+      const cy = r.candidates.find((c) => c.name === 'Cy');
+      assert.equal(cy.openCount, 8);
+      assert.equal(cy.checkFailed, true);
+      assert.equal(cy.line, 'Cy — 8 open items — check failed; workload unverified');
+      assert.equal(twgCorroborationCalls.get('m-3') - callsBefore, 1);
+      assert.match(r.notes.join(' '), /Bo: Teamwork Graph showed 0; Jira shows 1 open item/);
+      assert.match(r.notes.join(' '), /Cy's workload could not be corroborated against Jira \(Jira search failed \(400\)\)/);
+      assert.match(r.headline, /Jira corrected 1 count the Teamwork Graph under-reported/);
+      assert.match(r.headline, /could not verify the workload against Jira/);
+      assert.equal(r.incomplete, true);
+    } finally {
+      twgCorroborationContradicts = new Set();
+      twgCorroborationFailOnce = {};
+      resetMembers();
+    }
+  });
+
+  it('a 500 on the check is retried once and then succeeds', async () => {
+    // Round 9: the r5.8 checkedIds set stopped any retry, so one
+    // transient error became a permanent "unverified" and looked
+    // systematic. A 500 is retried once; on success the candidate is
+    // verified and the response is not incomplete. The call counter
+    // accumulates across tests, so the retry assertion is a delta.
+    fourMembers();
+    twgCorroborationFailOnce = { 'm-2': 500 };
+    const callsBefore = twgCorroborationCalls.get('m-2') || 0;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion.openCount, 3);
+      assert.equal(r.incomplete, false);
+      assert.equal(twgCorroborationCalls.get('m-2') - callsBefore, 2);
+      assert.doesNotMatch(r.headline, /could not verify the workload against Jira/);
+    } finally {
+      twgCorroborationFailOnce = {};
+      resetMembers();
+    }
+  });
+
+  it('a 429 on the check is retried once and then succeeds', async () => {
+    fourMembers();
+    twgCorroborationFailOnce = { 'm-2': 429 };
+    const callsBefore = twgCorroborationCalls.get('m-2') || 0;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.incomplete, false);
+      assert.equal(twgCorroborationCalls.get('m-2') - callsBefore, 2);
+    } finally {
+      twgCorroborationFailOnce = {};
+      resetMembers();
+    }
+  });
+
+  it('a 400 on the check is not retried: one call, candidate kept, incomplete flagged', async () => {
+    fourMembers();
+    twgCorroborationFailOnce = { 'm-2': 400 };
+    const callsBefore = twgCorroborationCalls.get('m-2') || 0;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.suggestion.openCount, 3);
+      assert.equal(r.incomplete, true);
+      assert.equal(twgCorroborationCalls.get('m-2') - callsBefore, 1);
+      assert.match(r.notes.join(' '), /Bo's workload could not be corroborated against Jira \(Jira search failed \(400\)\)/);
+      assert.match(r.headline, /could not verify the workload against Jira/);
+    } finally {
+      twgCorroborationFailOnce = {};
+      resetMembers();
+    }
+  });
+
+  it('the suggest-owner log line counts contradictions, check errors and status classes', async () => {
+    // Round 9: the Ryan round cost a debugging cycle because the log
+    // could not say whether a 0 was contradicted or its check had
+    // failed. The counters say so now — counts and flags only, no ids.
+    // Bo's graph count is 3, so the contradiction needs a Jira count
+    // above it (6), not the 1-item boolean fixture — max(graph, Jira)
+    // only corrects upward.
+    fourMembers();
+    twgCorroborationCounts = { 'm-2': 6 };
+    twgCorroborationFailOnce = { 'm-3': 400 };
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...args) => { lines.push(args.join(' ')); };
+    try {
+      await ask('MOBL-70');
+    } finally {
+      console.log = origLog;
+      twgCorroborationCounts = {};
+      twgCorroborationFailOnce = {};
+      resetMembers();
+    }
+    const logged = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const outcome = logged.find((o) => o.shipguard === 'suggest-owner');
+    assert.ok(outcome, 'expected a suggest-owner log line');
+    assert.equal(outcome.contradicted, 1);
+    assert.equal(outcome.checkErrors, 1);
+    assert.deepEqual(outcome.errorClasses, { '4xx': 1 });
+    assert.equal(outcome.suggested, true);
+  });
+
+  it('nobody under the limit and a check failed: the honest headline is the verification failure', async () => {
+    // Round 9: with nobody under the limit AND a failed check, the
+    // limit claim itself is unverified — a member's graph count might
+    // be wrong — so the headline says so instead of asserting
+    // "nobody is under the limit" on unverified data.
+    twgCorroborationFails = true;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /The lowest-load members on Team Pulse could not be verified against Jira, so no owner can be suggested\./);
+      assert.doesNotMatch(r.headline, /Nobody on Team Pulse is under the 10 open-item limit/);
+    } finally {
+      twgCorroborationFails = false;
       resetMembers();
     }
   });
