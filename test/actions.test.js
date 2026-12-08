@@ -67,12 +67,13 @@ let twgTeamsPageFails = false;
 // "roster empty after the filter on a partial list" headline (round 8).
 let twgMembersPageFails = false;
 // Corroboration fixture: the Jira count behind `assignee = "<id>" AND
-// statusCategory != Done`, maxResults=11. twgCorroborationCounts maps an
-// accountId to the number of open items Jira returns (the graph count
-// is raised to max(graph, Jira)); twgCorroborationContradicts is the
-// old boolean form (1 item) and still works. The fake honours the
-// maxResults in the URL, so a Jira count above the cap comes back as
-// exactly 11 rows — "at least 11", never the true count.
+// statusCategory != Done`, maxResults=21 (the openLoad cap, round 10).
+// twgCorroborationCounts maps an accountId to the number of open items
+// Jira returns (the graph count is raised to max(graph, Jira));
+// twgCorroborationContradicts is the old boolean form (1 item) and
+// still works. The fake honours the maxResults in the URL, so a Jira
+// count above the cap comes back as exactly 21 rows — "at least 21",
+// never the true count.
 // twgCorroborationFailOnce maps an id to an HTTP status the FIRST call
 // returns (the retry test: 500/429 are retried once, 400 is not);
 // twgCorroborationCalls counts calls per id so tests can prove the
@@ -233,9 +234,9 @@ const fakeRequestJira = async (url) => {
   if (d.includes('parent = ')) return { ok: true, json: async () => ({ issues: [] }) };
   if (u.includes('search/jql')) {
     // Corroboration: `assignee = "<id>" AND statusCategory != Done`,
-    // maxResults=11. The fake answers the configured Jira count
-    // (capped at maxResults), 0 by default — the graph count stands
-    // unless Jira says more.
+    // maxResults=21 (the openLoad cap, round 10). The fake answers
+    // the configured Jira count (capped at maxResults), 0 by default
+    // — the graph count stands unless Jira says more.
     const corroborated = d.match(/assignee = "([^"]+)"/);
     if (corroborated) {
       const id = corroborated[1];
@@ -504,6 +505,46 @@ describe('teamOverload failed reads (round 4, item 2b)', () => {  it('a failed r
     assert.equal(r.members[0].openCount, 12);
   });
 
+  it('a graph-light but Jira-heavy member shows the Jira count (round 10)', async () => {
+    // Round 10: team-overload goes through the same openLoad() as
+    // suggest-owner — max(graph, Jira). Ana reads 3 in the graph but
+    // Jira sees 15, so she is overloaded at 15, not 3. Before this,
+    // team-overload was graph-only and would have shown her at 3
+    // while suggest-owner showed 15 for the same person.
+    twgCounts = { 'm-1': 3, 'm-2': 12 };
+    twgCorroborationCounts = { 'm-1': 15 };
+    try {
+      const r = await teamOverload({ context: { accountId: 'asker-1' } });
+      assert.match(r.headline, /Ana \(15\), Bo \(12\) are overloaded/);
+      const ana = r.members.find((m) => m.name === 'Ana');
+      assert.equal(ana.openCount, 15);
+      assert.equal(ana.overloaded, true);
+      assert.match(r.notes.join(' '), /Ana: Teamwork Graph showed 3; Jira shows 15 open items/);
+    } finally {
+      twgCorroborationCounts = {};
+      twgCounts = { 'm-1': 12, 'm-2': 12 };
+    }
+  });
+
+  it('a capped count says "at least 21" in the headline, never an exact 21 (round 10)', async () => {
+    // Round 10: with the cap at 21, a member whose Jira count is 25
+    // reads "at least 21" — an exact-looking "21 open items" would
+    // be false (the true count is 25+).
+    twgCounts = { 'm-1': 3, 'm-2': 3 };
+    twgCorroborationCounts = { 'm-1': 25 };
+    try {
+      const r = await teamOverload({ context: { accountId: 'asker-1' } });
+      assert.match(r.headline, /Ana is overloaded with at least 21 open items/);
+      assert.doesNotMatch(r.headline, /with 21 open items/);
+      const ana = r.members.find((m) => m.name === 'Ana');
+      assert.equal(ana.openCount, 21);
+      assert.equal(ana.lowerBound, true);
+    } finally {
+      twgCorroborationCounts = {};
+      twgCounts = { 'm-1': 12, 'm-2': 12 };
+    }
+  });
+
   it('an empty userTeams result is retried through teamFor', async () => {
     // Round 6: team-overload shared the latent empty-read handling —
     // it called twgAll directly. A rate-limited first read must be
@@ -712,11 +753,17 @@ describe('suggestOwner (Dec 8)', () => {
     assert.match(r.headline, /MOBL-71 is Done\. No owner suggestion needed\./);
   });
 
-  it('nobody under the limit: no suggestion, lowest shown as over-limit context', async () => {
-    // Default roster Ana 12, Bo 12 — both over the limit.
+  it('nobody under the limit: no suggestion, verified floor stated, no lowest person named', async () => {
+    // Default roster Ana 12, Bo 12 — both over the limit. Round 10:
+    // the headline states the verified floor (the minimum verified
+    // count across members) and names NO lowest person — naming one
+    // on a capped tie is false precision (the 8 Dec live shape named
+    // Emma Paris "lowest" on a four-way tie at the cap).
     const r = await ask('MOBL-70');
     assert.equal(r.suggestion, null);
-    assert.match(r.headline, /Nobody on Team Pulse is under the 10 open-item limit\. Lowest current load is Ana with 12 open items \(over the limit\), so no suggestion\./);
+    assert.match(r.headline, /Nobody on Team Pulse is verifiably under the 10-item limit; all 2 members have at least 12 open items\./);
+    assert.doesNotMatch(r.headline, /Lowest current load is/);
+    assert.doesNotMatch(r.headline, /Ana|Bo/);
     assert.equal(r.candidates[0].name, 'Ana');
     assert.equal(r.candidates[0].openCount, 12);
     assert.equal(r.candidates[0].overLimit, true);
@@ -851,10 +898,12 @@ describe('suggestOwner (Dec 8)', () => {
     assert.equal(diag.teamSource, null);
   });
 
-  it('counts come from the same assignedWorkOpen() the overload path uses', async () => {
+  it('counts come from the same openLoad() the overload path uses', async () => {
     // Same stubbed graph answers, two actions: the counts must agree,
     // or the suggestion and the overload answer would contradict each
-    // other on the same live data.
+    // other on the same live data. Round 10: both go through the one
+    // shared openLoad() helper, so this is stronger than a mock
+    // agreement — it is the same code path.
     fourMembers();
     try {
       const s = await ask('MOBL-70');
@@ -933,7 +982,7 @@ describe('suggestOwner (Dec 8)', () => {
       const r = await ask('MOBL-70');
       assert.equal(r.suggestion, null);
       assert.equal(r.candidates.find((c) => c.name === 'config-fy26-bot'), undefined);
-      assert.match(r.headline, /Nobody on Team Pulse is under the 10 open-item limit/);
+      assert.match(r.headline, /Nobody on Team Pulse is verifiably under the 10-item limit/);
     } finally {
       twgBulkOverrides = {};
       resetMembers();
@@ -1163,9 +1212,10 @@ describe('suggestOwner (Dec 8)', () => {
       assert.equal(r.suggestion.tiedAtLowest, 3);
       assert.match(r.suggestion.line, /tied at 0 with 3 others/);
       // And every displayed 0 was actually checked, not just the first:
-      // the first pass checked config, Emma, Jennifer, Kevin and Max;
-      // the second pass checked Cassi after her correction promoted
-      // her into the displayed five.
+      // openLoad checks the whole roster up front (round 10), so all
+      // seven members were corroborated — the old two-pass shape
+      // (first pass config/Emma/Jennifer/Kevin/Max, second pass Cassi
+      // after her correction promoted her) is gone.
       for (const id of ['m-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7']) {
         assert.ok(twgCorroborationChecked.has(id), `expected ${id} to be corroborated`);
       }
@@ -1219,13 +1269,17 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
-  it('Release Squad live shape: a 0 contradicted past the cap leaves underLimit and the next member is suggested', async () => {
-    // Round 9, live 8 Dec: Ryan Lee read 0 in the graph, but Jira
-    // sees 20 open items for him — with the maxResults=11 cap his
-    // count becomes "at least 11", over the limit, so he leaves
-    // underLimit and Jennifer (3) is suggested. The re-sort,
-    // overLimit, suggestion and tie are all recomputed from the
-    // final counts: a stale order here would still suggest Ryan.
+  it('Release Squad live shape: Ryan at 1 (corroborated, non-zero) is suggested over four capped members', async () => {
+    // Round 10, live 8 Dec (verified by hand in Jira, 13:57–13:58
+    // WIB): Jennifer 1,083, Emma 34, Kevin 28, Andre 31 — all four
+    // cap at 21 ("at least 21"). Ryan was reassigned down to 1 open
+    // item (ITO-9623, kept by an Automation for Jira rule) — so
+    // max(graph 0, Jira 1) = 1, verified against Jira, and he is the
+    // clear winner by far. This is the redefined hard stop: ONE live
+    // suggestion end to end on a corroborated NON-ZERO candidate.
+    // The re-sort, overLimit, suggestion and tie are all recomputed
+    // from the final counts: a stale order here would still suggest
+    // nobody.
     twgMembers = [
       { accountId: 'm-1', name: 'Andre Andrs' },
       { accountId: 'm-2', name: 'Kevin Campbell' },
@@ -1234,24 +1288,103 @@ describe('suggestOwner (Dec 8)', () => {
       { accountId: 'm-5', name: 'Ryan Lee' },
     ];
     twgCounts = { 'm-1': 12, 'm-2': 8, 'm-3': 5, 'm-4': 3, 'm-5': 0 };
-    twgCorroborationCounts = { 'm-5': 20 };
+    twgCorroborationCounts = { 'm-1': 31, 'm-2': 28, 'm-3': 34, 'm-4': 1083, 'm-5': 1 };
     try {
       const r = await ask('MOBL-70');
-      assert.equal(r.suggestion.name, 'Jennifer Evans');
-      assert.equal(r.suggestion.openCount, 3);
+      assert.equal(r.suggestion.name, 'Ryan Lee');
+      assert.equal(r.suggestion.openCount, 1);
+      assert.equal(r.suggestion.corrected, true);
+      assert.equal(r.suggestion.jiraCount, 1);
       assert.equal(r.suggestion.tiedAtLowest, 0);
-      const ryan = r.candidates.find((c) => c.name === 'Ryan Lee');
-      assert.equal(ryan.openCount, 11);
-      assert.equal(ryan.lowerBound, true);
-      assert.equal(ryan.overLimit, true);
-      assert.equal(ryan.corrected, true);
-      assert.equal(ryan.line, 'Ryan Lee — at least 11 open items (over the 10-item limit) (Teamwork Graph showed 0; Jira shows at least 11)');
-      assert.match(r.notes.join(' '), /Ryan Lee: Teamwork Graph showed 0; Jira shows at least 11 open items/);
-      assert.match(r.headline, /Jira corrected 1 count the Teamwork Graph under-reported/);
+      assert.equal(r.suggestion.line, 'Ryan Lee — 1 open item (Teamwork Graph showed 0; Jira shows 1) — lowest current load');
+      const jennifer = r.candidates.find((c) => c.name === 'Jennifer Evans');
+      assert.equal(jennifer.openCount, 21);
+      assert.equal(jennifer.lowerBound, true);
+      assert.equal(jennifer.overLimit, true);
+      assert.equal(jennifer.corrected, true);
+      assert.equal(jennifer.line, 'Jennifer Evans — at least 21 open items (over the 10-item limit) (Teamwork Graph showed 3; Jira shows at least 21)');
+      const emma = r.candidates.find((c) => c.name === 'Emma Paris');
+      assert.equal(emma.openCount, 21);
+      assert.equal(emma.line, 'Emma Paris — at least 21 open items (over the 10-item limit) (Teamwork Graph showed 5; Jira shows at least 21)');
+      const kevin = r.candidates.find((c) => c.name === 'Kevin Campbell');
+      assert.equal(kevin.openCount, 21);
+      assert.equal(kevin.line, 'Kevin Campbell — at least 21 open items (over the 10-item limit) (Teamwork Graph showed 8; Jira shows at least 21)');
+      const andre = r.candidates.find((c) => c.name === 'Andre Andrs');
+      assert.equal(andre.openCount, 21);
+      assert.equal(andre.line, 'Andre Andrs — at least 21 open items (over the 10-item limit) (Teamwork Graph showed 12; Jira shows at least 21)');
+      assert.match(r.notes.join(' '), /Ryan Lee: Teamwork Graph showed 0; Jira shows 1 open item/);
+      assert.match(r.headline, /Jira corrected 5 counts the Teamwork Graph under-reported/);
       assert.match(r.headline, /5 members checked/);
-      // Never display "11 open items" as an exact count.
-      assert.doesNotMatch(r.headline, /11 open items, lowest/);
-      assert.doesNotMatch(ryan.line, /— 11 open items/);
+      // Never display "21 open items" as an exact count.
+      assert.doesNotMatch(r.headline, /21 open items, lowest/);
+      assert.doesNotMatch(jennifer.line, /— 21 open items/);
+    } finally {
+      twgCorroborationCounts = {};
+      resetMembers();
+    }
+  });
+
+  it('Release Squad all-at-cap shape: nobody under the limit, headline carries the correction clause and the verified floor', async () => {
+    // Round 10 headline fixes (a)+(b), live 8 Dec before the Ryan
+    // reassignment: all five members corroborated to "at least 21",
+    // so there is no suggestion — and the headline must carry BOTH
+    // the "Jira corrected 5 counts" clause (it was missing live in
+    // the nobody path) AND the verified floor, naming NO lowest
+    // person (the live headline named Emma Paris "lowest" on a
+    // capped four-way tie — false precision). The live Ryan count
+    // was 20 (exact, floor 20); this test uses 25 to put all five at
+    // the cap — the capped-tie case the headline fix targets, where
+    // the floor becomes 21.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Andre Andrs' },
+      { accountId: 'm-2', name: 'Kevin Campbell' },
+      { accountId: 'm-3', name: 'Emma Paris' },
+      { accountId: 'm-4', name: 'Jennifer Evans' },
+      { accountId: 'm-5', name: 'Ryan Lee' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 8, 'm-3': 5, 'm-4': 3, 'm-5': 0 };
+    twgCorroborationCounts = { 'm-1': 31, 'm-2': 28, 'm-3': 34, 'm-4': 1083, 'm-5': 25 };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /Nobody on Team Pulse is verifiably under the 10-item limit; all 5 members have at least 21 open items; Jira corrected 5 counts the Teamwork Graph under-reported\./);
+      assert.doesNotMatch(r.headline, /Lowest current load is/);
+      assert.doesNotMatch(r.headline, /Emma Paris|Jennifer Evans|Kevin Campbell|Andre Andrs|Ryan Lee/);
+      assert.equal(r.candidates.length, 5);
+      assert.ok(r.candidates.every((c) => c.overLimit));
+      assert.ok(r.candidates.every((c) => c.openCount === 21 && c.lowerBound));
+      assert.equal(r.candidates.find((c) => c.name === 'Ryan Lee').line, 'Ryan Lee — at least 21 open items (over the 10-item limit) (Teamwork Graph showed 0; Jira shows at least 21)');
+    } finally {
+      twgCorroborationCounts = {};
+      resetMembers();
+    }
+  });
+
+  it('cap 21: a Jira count of 20 is exact, a Jira count of 25 is "at least 21" — both bands decidable', async () => {
+    // Round 10: the corroboration cap moves 11 -> 21 so BOTH overload
+    // bands are decidable — an exact 20 is overloaded (11–20), and
+    // a count at the cap is "at least 21", severely overloaded (21+).
+    // Never display an exact count at the cap.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-3', name: 'Cy' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 3, 'm-3': 8 };
+    twgCorroborationCounts = { 'm-2': 20, 'm-3': 25 };
+    try {
+      const r = await ask('MOBL-70');
+      const bo = r.candidates.find((c) => c.name === 'Bo');
+      assert.equal(bo.openCount, 20);
+      assert.equal(bo.lowerBound, false);
+      assert.equal(bo.overLimit, true);
+      assert.equal(bo.line, 'Bo — 20 open items (over the 10-item limit) (Teamwork Graph showed 3; Jira shows 20)');
+      const cy = r.candidates.find((c) => c.name === 'Cy');
+      assert.equal(cy.openCount, 21);
+      assert.equal(cy.lowerBound, true);
+      assert.equal(cy.overLimit, true);
+      assert.equal(cy.line, 'Cy — at least 21 open items (over the 10-item limit) (Teamwork Graph showed 8; Jira shows at least 21)');
+      assert.doesNotMatch(cy.line, /— 21 open items/);
     } finally {
       twgCorroborationCounts = {};
       resetMembers();

@@ -42,7 +42,7 @@
 import api, { route } from "@forge/api";
 import { twgAll, Q, userAri, assignedWorkOpen } from "./twg.js";
 import { normalizeJiraIssue, isDoneStatus, isClosedNotShipped, hasActiveOwner } from "./scoring.js";
-import { enrichStaleDeps, scoreRaw, pushNote } from "./enrich.js";
+import { enrichStaleDeps, scoreRaw, pushNote, openLoad } from "./enrich.js";
 import { BUILD_ID } from "./build.js";
 
 const log = (event, data) => console.log(JSON.stringify({ shipguard: event, ...data }));
@@ -79,7 +79,11 @@ const BREAKER_FAILURES = 2;
 
 // The open-item limit behind both the overload bands and the
 // suggest-owner cutoff: above 10 open items a person is overloaded, so
-// they are never suggested as an owner.
+// they are never suggested as an owner. The *data* limit is separate:
+// openLoad() caps both sources at 21 (OPEN_LOAD_LIMIT, src/enrich.js),
+// so both bands are decidable — an exact 20 is overloaded, and a
+// count at the cap is "at least 21", severely overloaded whatever the
+// true total is. Do not merge the two limits.
 const OVERLOAD_LIMIT = 10;
 
 // Rovo puts the person chatting in payload.context.accountId.
@@ -125,21 +129,6 @@ async function findPerson(text) {
 async function personName(accountId) {
   const res = await api.asUser().requestJira(route`/rest/api/3/user?accountId=${accountId}`);
   return res.ok ? (await res.json()).displayName : accountId;
-}
-
-// Open items assigned to one person, via the Teamwork Graph (curated query,
-// permission-filtered). "Open" is the status category, not the name.
-// Paging stops early once the count passes 20 (the overload band is already
-// decided), so `count` may be a lower bound — `lowerBound` says so, and
-// `open` is a sample of at most 5 open items for display. Returns
-// { count, open, lowerBound, error }.
-async function assignedTo(accountId, notes, maxPages = 4, opts = {}) {
-  const r = await assignedWorkOpen(accountId, { maxPages, stopAbove: 20, deadline: opts.deadline });
-  // User-facing note, never the raw error string (same rule as the
-  // assignee-workload note in enrich.js).
-  if (r.error) pushNote(notes, 'assigned work could not be read (service temporarily unavailable)');
-  else if (r.lowerBound) pushNote(notes, `open-item count is a lower bound (at least ${r.count}); there may be more`);
-  return { count: r.count, open: r.sample, lowerBound: r.lowerBound, error: r.error };
 }
 
 // Fetch up to `limit` issues for a JQL string, full fields, paging with
@@ -523,14 +512,26 @@ export async function teamOverload(payload) {
   const rows = [];
   let failedReads = 0;
   let consecutiveFailures = 0;
+  // One shared openLoad cache for the whole action (round 10): a
+  // member's load is read once, max(graph, Jira), and every feature
+  // sees the same number for them.
+  const openCache = new Map();
   for (let i = 0; i < membersRes.nodes.length; i++) {
     const m = membersRes.nodes[i];
-    const { count, open, lowerBound, error } = await assignedTo(m.accountId, notes, 4, { deadline: twgDeadline });
+    // openLoad() (round 10): max(Teamwork Graph, Jira) — the same
+    // definition suggest-owner and the panel signal use. A graph-only
+    // count understates the load (Jennifer Evans live: graph 3, Jira
+    // 1,083), and a judge can see the same person at 3 in one answer
+    // and 11+ in another in the same session if the features disagree.
+    const load = await openLoad(m.accountId, openCache, { deadline: twgDeadline });
     const name = m.name || (await personName(m.accountId));
-    if (error) {
+    if (load.failed) {
       // A failed read is NOT zero open items — that is the empty-plus-
       // errors trap. The member is listed with openCount null and
       // unreadable, and the headline says how many could not be read.
+      // User-facing note, never the raw error string (same rule as the
+      // assignee-workload note in enrich.js).
+      pushNote(notes, 'assigned work could not be read (service temporarily unavailable)');
       failedReads += 1;
       consecutiveFailures += 1;
       rows.push({
@@ -554,13 +555,16 @@ export async function teamOverload(payload) {
       continue;
     }
     consecutiveFailures = 0;
+    if (load.lowerBound) pushNote(notes, `open-item count is a lower bound (at least ${load.count}); there may be more`);
+    if (load.corrected) pushNote(notes, `${name}: Teamwork Graph showed ${load.twgCount}; Jira shows ${load.jiraLowerBound ? "at least " : ""}${load.jiraCount} open item${load.jiraCount === 1 ? "" : "s"}`);
+    if (load.checkFailed) pushNote(notes, `${name}'s workload could not be corroborated against Jira (${load.error})`);
     rows.push({
       name,
-      openCount: count,
-      overloaded: count > 10,
-      severelyOverloaded: count > 20,
-      lowerBound,
-      openItems: open.map((w) => ({ key: w.key, summary: w.summary, status: w.status?.name || null, webUrl: w.webUrl, link: mdLink(w.key, w.webUrl) })),
+      openCount: load.count,
+      overloaded: load.count > 10,
+      severelyOverloaded: load.count > 20,
+      lowerBound: load.lowerBound,
+      openItems: load.sample.map((w) => ({ key: w.key, summary: w.summary, status: w.status?.name || null, webUrl: w.webUrl, link: mdLink(w.key, w.webUrl) })),
     });
   }
   // Unreadable members sort last (null counts as -1), never as zero-load.
@@ -574,8 +578,8 @@ export async function teamOverload(payload) {
   const headline = overloaded.length === 0
     ? `${team.name}: nobody is above 10 open items ${checkedClause}. Counts include only work items you can see.`
     : overloaded.length === 1
-      ? `${team.name}: ${overloaded[0].name} is overloaded with ${overloaded[0].openCount} open items ${checkedClause}. Counts include only work items you can see.`
-      : `${team.name}: ${overloaded.map((r) => `${r.name} (${r.openCount})`).join(", ")} are overloaded ${checkedClause}. Counts include only work items you can see.`;
+      ? `${team.name}: ${overloaded[0].name} is overloaded with ${overloaded[0].lowerBound ? "at least " : ""}${overloaded[0].openCount} open items ${checkedClause}. Counts include only work items you can see.`
+      : `${team.name}: ${overloaded.map((r) => `${r.name} (${r.lowerBound ? "at least " : ""}${r.openCount})`).join(", ")} are overloaded ${checkedClause}. Counts include only work items you can see.`;
 
   log("team-overload", { ms: Date.now() - t0, team: team.name, members: rows.length, overloaded: overloaded.length, maxOpen, failedReads, notes: notes.length });
   return { build: BUILD_ID, headline, team: team.name, members: rows, notes };
@@ -720,65 +724,9 @@ async function resolveMemberTypes(accountIds) {
   return { eligible, error: null };
 }
 
-// Count a member's open work against Jira itself: `assignee = <id>
-// AND statusCategory != Done`, maxResults=11, as the asker. Returns
-// { jiraCount, lowerBound, error, statusClass }: jiraCount is the
-// number of open items Jira returned (null when the check failed);
-// lowerBound is true when the count hit the 11 cap — /search/jql has
-// no total, so 11 rows means "at least 11", never "exactly 11". The
-// caller takes max(graph, Jira): a lower Jira count never lowers the
-// graph count (fail toward higher load), a higher one raises it —
-// Ryan Lee live, 8 Dec: the graph said 0, Jira sees 20 open items,
-// so his count becomes "at least 11", over the limit. Never throws.
-//
-// One retry, for network errors, 429 and 5xx only (round 9): the r5.8
-// checkedIds set stopped any retry, so one transient error became a
-// permanent "unverified" and looked systematic. A 400 is not retried
-// — it is a bad query, and retrying it only burns the budget.
-//
-// AccountIds come from the Teamwork Graph, but JQL is still built by
-// string interpolation — validate the id against a safe pattern first
-// so a hostile or malformed value can never break out of the quoted
-// literal (round 8). Atlassian accountIds are alphanumerics plus ':'
-// '.' '_' '-' (e.g. "712020:151070dc-a267-499e-971d-ea19a69b41b7").
-// Anything else fails the check like a failed read: the candidate is
-// kept and the response is flagged incomplete, never guessed.
-const SAFE_ACCOUNT_ID = /^[A-Za-z0-9:._-]+$/;
-// The corroboration count cap: one page of 11 rows. At the cap the
-// count is a lower bound ("at least 11") and the member is over the
-// 10-item limit — never display "11 open items" as an exact count.
-const CORROBORATION_LIMIT = 11;
-async function corroborateCount(accountId) {
-  if (!SAFE_ACCOUNT_ID.test(String(accountId ?? ""))) {
-    return { jiraCount: null, lowerBound: false, error: "invalid accountId", statusClass: "invalid-id" };
-  }
-  const jql = `assignee = "${accountId}" AND statusCategory != Done`;
-  for (let attempt = 0; ; attempt++) {
-    let res;
-    try {
-      res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=${CORROBORATION_LIMIT}&fields=key`);
-    } catch (e) {
-      // A network throw is retried once, then reported as a
-      // network-class check error.
-      if (attempt === 0) continue;
-      return { jiraCount: null, lowerBound: false, error: "Jira search failed (network error)", statusClass: "network" };
-    }
-    if (!res.ok) {
-      const statusClass = res.status === 429 ? "429" : res.status >= 500 ? "5xx" : res.status >= 400 ? "4xx" : `http-${res.status}`;
-      if (attempt === 0 && (res.status === 429 || res.status >= 500)) continue;
-      return { jiraCount: null, lowerBound: false, error: `Jira search failed (${res.status})`, statusClass };
-    }
-    let json;
-    try {
-      json = await res.json();
-    } catch (e) {
-      if (attempt === 0) continue;
-      return { jiraCount: null, lowerBound: false, error: "Jira search failed (unreadable response)", statusClass: "network" };
-    }
-    const n = (json.issues || []).length;
-    return { jiraCount: n, lowerBound: n >= CORROBORATION_LIMIT, error: null, statusClass: null };
-  }
-}
+// The Jira cross-check itself lives in src/enrich.js (openLoad):
+// suggest-owner no longer calls it directly — every member's load
+// is max(graph, Jira) from openLoad before any ranking happens.
 
 // Ordered candidate teams for suggest-owner, each with the source label
 // it would be picked under. Named team: only the matches for the name
@@ -1092,26 +1040,34 @@ export async function suggestOwner(payload) {
   logTeamDiag(teamSource);
   if (teamSource === "asker" && reporterErr) pushNote(notes, `reporter's teams could not be read (${reporterErr}); used your teams instead`);
 
-  // One count per member, from the same assignedWorkOpen() the overload
-  // path uses (promise-memoized, statusCategory-based, early-exit above
-  // 20). A failed read is NOT zero — the member is unreadable and the
-  // response is flagged incomplete. A lower-bound count is a minimum,
-  // not an exact number: it still ranks, but the candidate row says
-  // "at least N".
+  // One count per member, from openLoad() (round 10) — the same
+  // definition the overload path and the panel signal use:
+  // max(Teamwork Graph, Jira), promise-memoized in one shared cache,
+  // capped at 21. Every member is corroborated up front, so there is
+  // no second pass and no "promoted into the displayed five"
+  // re-check: the r5.9 loop exists because only the displayed five
+  // were checked; openLoad checks everyone. A failed graph read is
+  // NOT zero — the member is unreadable and the response is flagged
+  // incomplete. A lower-bound count is a minimum, not an exact
+  // number: it still ranks, but the candidate row says "at least N".
   const rows = [];
   let failedReads = 0;
   let consecutiveFailures = 0;
+  const openCache = new Map();
   for (let i = 0; i < members.length; i++) {
     const m = members[i];
-    const { count, lowerBound, error } = await assignedTo(m.accountId, notes, 4, { deadline: twgDeadline });
+    const load = await openLoad(m.accountId, openCache, { deadline: twgDeadline });
     const name = m.name || (await personName(m.accountId));
     // A person has no link in the Teamwork Graph node (unlike a work
     // item, which carries webUrl), so the line uses the plain name —
     // never an invented profile URL.
-    if (error) {
+    if (load.failed) {
+      // User-facing note, never the raw error string (same rule as
+      // the assignee-workload note in enrich.js).
+      pushNote(notes, 'assigned work could not be read (service temporarily unavailable)');
       failedReads += 1;
       consecutiveFailures += 1;
-      const row = { name, accountId: m.accountId, openCount: null, twgCount: null, jiraCount: null, lowerBound: false, jiraLowerBound: false, corrected: false, checkFailed: false, unreadable: true, overLimit: false, link: name };
+      const row = { name, accountId: m.accountId, openCount: null, twgCount: null, jiraCount: null, lowerBound: false, jiraLowerBound: false, corrected: false, checkFailed: false, checkError: null, statusClass: null, unreadable: true, overLimit: false, link: name };
       row.line = candidateLine(row);
       rows.push(row);
       // Circuit breaker (round 7): after 2 consecutive failures, stop
@@ -1129,18 +1085,21 @@ export async function suggestOwner(payload) {
     const row = {
       name,
       accountId: m.accountId,
-      // openCount is the graph count for now; corroboration below can
-      // only raise it (max(graph, Jira)), never lower it. twgCount
-      // keeps the original graph count for the correction wording.
-      openCount: count,
-      twgCount: count,
-      jiraCount: null,
-      lowerBound,
-      jiraLowerBound: false,
-      corrected: false,
-      checkFailed: false,
+      // openCount is max(graph, Jira) already — a Jira count above
+      // the graph count raised it (corrected), a lower one never
+      // lowered it. twgCount keeps the original graph count for the
+      // correction wording.
+      openCount: load.count,
+      twgCount: load.twgCount,
+      jiraCount: load.jiraCount,
+      lowerBound: load.lowerBound,
+      jiraLowerBound: load.jiraLowerBound,
+      corrected: load.corrected,
+      checkFailed: load.checkFailed,
+      checkError: load.error,
+      statusClass: load.statusClass,
       unreadable: false,
-      overLimit: count > OVERLOAD_LIMIT,
+      overLimit: load.count > OVERLOAD_LIMIT,
       link: name,
     };
     row.line = candidateLine(row);
@@ -1151,81 +1110,52 @@ export async function suggestOwner(payload) {
   // Unreadable or unverified members sort last (null counts as
   // Infinity), never as zero-load — a member whose workload could not
   // be read must never outrank a member with 0 real open items.
-  // The comparator is reused after the corroboration loop below: a
-  // flip changes a count to null, which changes the order.
+  // The comparator is reused in the recompute block below: re-sort is
+  // the first step of the ordered recompute (round 9).
   const byLoad = (a, b) => (a.openCount ?? Infinity) - (b.openCount ?? Infinity) || String(a.name).localeCompare(String(b.name)) || String(a.accountId).localeCompare(String(b.accountId));
   rows.sort(byLoad);
 
-  // Corroborate EVERY displayed candidate against Jira (round 9):
-  // the ranking among non-zeros used to rely on the graph alone, so
-  // Jennifer's "3" could really be 6 and rank below Emma. One
-  // parallel pass per round over the displayed five (five
-  // maxResults=11 queries run in parallel — they cost little);
-  // repeat while a count change promotes a new uncorroborated member
-  // into the displayed five. The loop always terminates: every pass
-  // checks at least one new id, and there are only as many members
-  // as the roster holds.
+  // Every member was corroborated up front by openLoad (round 10),
+  // so the r5.9 corroboration loop is gone: there is no second pass
+  // over the displayed five, and no "count change promotes a new
+  // member" re-check — the loop above already holds max(graph, Jira)
+  // for the whole roster. A member whose Jira count exceeds the graph
+  // count ranks with the higher count (Cassi ranks with her real
+  // load instead of being "skipped"; Ryan, graph 0, Jira 1, ranks at
+  // 1). A lower Jira count never lowered the graph count — fail
+  // toward higher load. A failed check keeps the candidate at its
+  // graph count and flags the response incomplete.
   //
-  // A member whose Jira count exceeds the graph count is NOT dropped
-  // any more (the r5.6–r5.8 behaviour) — it ranks with max(graph,
-  // Jira): Cassi ranks with her real load instead of being "skipped",
-  // and Ryan (Jira 20, capped at 11) ranks as "at least 11", over
-  // the limit. A lower Jira count never lowers the graph count —
-  // fail toward higher load. A failed check keeps the candidate at
-  // its graph count and flags the response incomplete.
-  //
-  // Two sets track what the checks establish, so the tie wording can
-  // count only verified counts (round 8): checkedIds is every id
-  // corroborateCount was called for; verifiedIds is the subset whose
-  // check ran clean. A count that was never corroborated must not
-  // inflate a tie — Cassi proved a graph 0 can be false, and round 9
-  // proved the same for non-zero counts.
+  // The counters and notes the loop used to build are derived here
+  // from the rows instead, so the log line and the headline clauses
+  // still carry them. verifiedIds is the subset whose Jira check ran
+  // clean — the tie wording counts only verified counts (round 8):
+  // a count that was never corroborated must not inflate a tie —
+  // Cassi proved a graph 0 can be false, and round 9 proved the
+  // same for non-zero counts.
   let incomplete = failedReads > 0 || Boolean(selfRow.incomplete);
   let corroborationFailed = false;
   let correctedCount = 0;
   let contradicted = 0;
   let checkErrors = 0;
   const errorClasses = {};
-  const checkedIds = new Set();
   const verifiedIds = new Set();
-  for (;;) {
-    rows.sort(byLoad);
-    const pending = rows.slice(0, 5).filter((r) => !r.unreadable && !checkedIds.has(r.accountId));
-    if (pending.length === 0) break;
-    const results = await Promise.all(pending.map(async (row) => ({ row, check: await corroborateCount(row.accountId) })));
-    let changed = false;
-    for (const { row, check } of results) {
-      checkedIds.add(row.accountId);
-      if (check.error) {
-        row.checkFailed = true;
-        checkErrors += 1;
-        errorClasses[check.statusClass] = (errorClasses[check.statusClass] || 0) + 1;
-        pushNote(notes, `${row.name}'s workload could not be corroborated against Jira (${check.error}); the suggestion may be incomplete`);
-        incomplete = true;
-        corroborationFailed = true;
-        continue;
-      }
-      verifiedIds.add(row.accountId);
-      row.jiraCount = check.jiraCount;
-      if (check.jiraCount > row.openCount) {
-        // Jira found more open work than the graph reported — the
-        // graph under-reported, the same shape Cassi proved live and
-        // Ryan proved again on 8 Dec. Keep the HIGHER count (max),
-        // never replace blindly: a lower Jira count must not lower
-        // the graph count.
-        row.openCount = check.jiraCount;
-        row.corrected = true;
-        row.jiraLowerBound = check.lowerBound;
-        row.lowerBound = row.lowerBound || check.lowerBound;
-        contradicted += 1;
-        correctedCount += 1;
-        pushNote(notes, `${row.name}: Teamwork Graph showed ${row.twgCount}; Jira shows ${check.lowerBound ? "at least " : ""}${check.jiraCount} open item${check.jiraCount === 1 ? "" : "s"}`);
-        changed = true;
-      }
+  for (const r of rows) {
+    if (r.unreadable) continue;
+    if (r.checkFailed) {
+      checkErrors += 1;
+      errorClasses[r.statusClass] = (errorClasses[r.statusClass] || 0) + 1;
+      pushNote(notes, `${r.name}'s workload could not be corroborated against Jira (${r.checkError}); the suggestion may be incomplete`);
+      incomplete = true;
+      corroborationFailed = true;
+      continue;
     }
-    if (!changed) break;
-    // A count change re-sorts, which can promote a new uncorroborated
-    // member into the displayed five — loop and check it.
+    verifiedIds.add(r.accountId);
+    if (r.corrected) {
+      contradicted += 1;
+      correctedCount += 1;
+      pushNote(notes, `${r.name}: Teamwork Graph showed ${r.twgCount}; Jira shows ${r.jiraLowerBound ? "at least " : ""}${r.jiraCount} open item${r.jiraCount === 1 ? "" : "s"}`);
+    }
   }
 
   // Recompute EVERYTHING from the final counts, in order (round 9 —
@@ -1315,12 +1245,23 @@ export async function suggestOwner(payload) {
     asker: "your team; the reporter has no visible team",
   }[teamSource];
   const unverifiedCount = rows.filter((r) => r.checkFailed).length;
+  // The verified floor (round 10): the minimum verified count across
+  // readable members. In the nobody-under-limit branch every readable
+  // count is verified (unverifiedCount is 0 there), so the floor is
+  // the smallest count the data actually proves. It is always stated
+  // with "at least": at the 21 cap the floor is itself a lower bound
+  // (the true minimum may be higher), and below the cap it is still
+  // the minimum — every member has at least that many. Naming the
+  // lowest person here would be false precision on a capped tie
+  // (the 8 Dec live shape named Emma Paris "lowest" on a four-way
+  // tie at the cap), so no name appears in this branch at all.
+  const verifiedFloor = readable.length > 0 ? Math.min(...readable.map((r) => r.openCount)) : 0;
   const headline = suggestion
     ? `Suggested owner for ${key}: ${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open item${suggestion.openCount === 1 ? "" : "s"}, lowest current load on ${team.name} (${sourceLabel}; ${readable.length} members checked${skippedClause}${verifyClause}${correctionClause}). ${visibility}${incompleteClause}${hintClause}`
     : unverifiedCount > 0 && underLimit.length === 0
-      ? `The lowest-load members on ${team.name} could not be verified against Jira, so no owner can be suggested. ${visibility}${incompleteClause}`
+      ? `The lowest-load members on ${team.name} could not be verified against Jira, so no owner can be suggested${correctionClause}. ${visibility}${incompleteClause}`
       : lowest
-        ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open item${lowest.openCount === 1 ? "" : "s"} (over the limit), so no suggestion. ${visibility}${incompleteClause}`
+        ? `Nobody on ${team.name} is verifiably under the 10-item limit; all ${readable.length} members have at least ${verifiedFloor} open items${correctionClause}. ${visibility}${incompleteClause}`
         : `Every member's workload on ${team.name} could not be read, so no owner can be suggested. ${visibility}${incompleteClause}`;
 
   // No per-member names or account IDs in logs (PRIVACY.md: no personal

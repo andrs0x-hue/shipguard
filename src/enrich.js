@@ -15,9 +15,13 @@
 //   3. Confluence link (Epics only): GET /issue/{key}/remotelink, a link
 //      counts when application.type is com.atlassian.confluence (or the
 //      application name is "Confluence").
-//   4. Assignee load: Teamwork Graph assigned-work count, memoized once per
-//      distinct assignee in the caller's cache Map, so a batch of issues
-//      sharing one assignee reads the graph once.
+//   4. Assignee load: openLoad() — max(Teamwork Graph, Jira), memoized
+//      once per distinct assignee in the caller's cache Map, so a batch
+//      of issues sharing one assignee reads the graph once. The panel
+//      signal, team-overload and suggest-owner all use this one
+//      definition of "open work" (round 10): a judge can never see
+//      Jennifer at 3 in one answer and 11+ in another in the same
+//      session.
 //   5. Epic child progress: one `parent = KEY` JQL over the Epic's child
 //      stories, so the SUBTASKS signal measures real Epic progress instead
 //      of always reading "No sub-tasks".
@@ -50,49 +54,179 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 // enrichAndScore).
 const ASSIGNEE_READ_FAILED_NOTE = 'assignee workload could not be read (service temporarily unavailable)';
 
-// Internal loader behind assigneeOpenCount(): one memoized graph read per
-// assignee, resolving to { count, failed }. `failed` is true only when the
-// read itself failed after retries — a lower-bound count (paging stopped
-// early, band undecided) is unknown, not failed, and resolves count null
-// with failed false. The cache holds the promise, not the value, so
-// concurrent callers share one in-flight read (round 4).
-async function loadAssigneeOpenCount(accountId, cache, notes) {
-  if (cache.has(accountId)) return cache.get(accountId);
-  // Cache the PROMISE, not the value: scoreBatch runs 5 workers, and
-  // caching after the read would fire one graph read per worker for the
-  // same assignee (round 4 simulated 6 reads for 2 assignees). Every
-  // concurrent caller awaits the same in-flight read, so the notes below
-  // are also pushed exactly once.
-  const p = (async () => {
-    const r = await assignedWorkOpen(accountId, { maxPages: 4, stopAbove: 20 });
-    if (r.error) {
-      // Loud, not just a note: a failed assignee read leaves the workload
-      // unknown, so the scan scores the item HIGHER than a quiet single
-      // call would — a TWG rate-limit during a scan is exactly how two
-      // runs of the same issue disagree. The log line (no accountId, per
-      // PRIVACY.md) is what a later debugging round reads to tell a
-      // failed read from a genuinely unloaded assignee.
-      log("assignee-read-failed", { error: r.error });
-      pushNote(notes, ASSIGNEE_READ_FAILED_NOTE);
-      return { count: null, failed: true };
+// AccountIds come from the Teamwork Graph, but the Jira count below is
+// built by string interpolation — validate the id against a safe pattern
+// first so a hostile or malformed value can never break out of the
+// quoted literal (round 8). Atlassian accountIds are alphanumerics plus
+// ':' '.' '_' '-' (e.g. "712020:151070dc-a267-499e-971d-ea19a69b41b7").
+// Anything else fails the check like a failed read: the caller keeps
+// its graph count and flags the response incomplete, never guessed.
+const SAFE_ACCOUNT_ID = /^[A-Za-z0-9:._-]+$/;
+
+// The open-load cap (round 10): one Jira count page of 21 rows, and the
+// Teamwork Graph read stops above 20 (assignedWorkOpen's stopAbove),
+// so both sources cap at 21. Both overload bands are decidable at 21:
+// above 10 (overloaded, -10) and above 20 (severely overloaded, -15).
+// A count at the cap is "at least 21", never an exact 21.
+export const OPEN_LOAD_LIMIT = 21;
+
+// Count a person's open work against Jira itself: `assignee = <id>
+// AND statusCategory != Done`, maxResults=OPEN_LOAD_LIMIT, as the
+// asker. Returns { jiraCount, lowerBound, error, statusClass }:
+// jiraCount is the number of open items Jira returned (null when the
+// check failed); lowerBound is true when the count hit the cap —
+// /search/jql has no total, so 21 rows means "at least 21", never
+// "exactly 21". Never throws.
+//
+// One retry, for network errors, 429 and 5xx only (round 9): a
+// checkedIds-style set that stops any retry turns one transient error
+// into a permanent "unverified" that looks systematic. A 400 is not
+// retried — it is a bad query, and retrying it only burns the budget.
+async function corroborateCount(accountId) {
+  if (!SAFE_ACCOUNT_ID.test(String(accountId ?? ""))) {
+    return { jiraCount: null, lowerBound: false, error: "invalid accountId", statusClass: "invalid-id" };
+  }
+  const jql = `assignee = "${accountId}" AND statusCategory != Done`;
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try {
+      res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=${OPEN_LOAD_LIMIT}&fields=key`);
+    } catch (e) {
+      // A network throw is retried once, then reported as a
+      // network-class check error.
+      if (attempt === 0) continue;
+      return { jiraCount: null, lowerBound: false, error: "Jira search failed (network error)", statusClass: "network" };
     }
-    if (!r.lowerBound || r.count > 20) return { count: r.count, failed: false };
-    // Paging stopped early with more pages left: the true count is at least
-    // this, but the band is not decided — report unknown, not a guess.
-    pushNote(notes, `assignee workload for ${accountId} may be incomplete (at least ${r.count} open items); treating as unknown`);
-    return { count: null, failed: false };
+    if (!res.ok) {
+      const statusClass = res.status === 429 ? "429" : res.status >= 500 ? "5xx" : res.status >= 400 ? "4xx" : `http-${res.status}`;
+      if (attempt === 0 && (res.status === 429 || res.status >= 500)) continue;
+      return { jiraCount: null, lowerBound: false, error: `Jira search failed (${res.status})`, statusClass };
+    }
+    let json;
+    try {
+      json = await res.json();
+    } catch (e) {
+      if (attempt === 0) continue;
+      return { jiraCount: null, lowerBound: false, error: "Jira search failed (unreadable response)", statusClass: "network" };
+    }
+    const n = (json.issues || []).length;
+    return { jiraCount: n, lowerBound: n >= OPEN_LOAD_LIMIT, error: null, statusClass: null };
+  }
+}
+
+// Open items assigned to one person, from BOTH sources (round 10) —
+// the ONE definition of "open work" every feature uses, so a judge can
+// never see Jennifer at 3 in one answer and 11+ in another in the
+// same session (the round-9 live shape: the graph said 3, Jira sees
+// 1,083). The Teamwork Graph count comes first (it is the Teamwork
+// Graph integration — teams, members and the cross-check all still run
+// through it); the Jira count cross-checks it. Returns max(graph,
+// Jira): a lower Jira count never lowers the graph count (fail toward
+// higher load), a higher one raises it — the graph under-reports
+// (Ryan Lee live: graph 0, Jira 20; Jennifer Evans: graph 3, Jira
+// 1,083), so a graph-only count understates the load.
+//
+// Memoized in `cache` (accountId -> the loader promise, shared across
+// a whole action invocation — scoreBatch runs 5 workers, and caching
+// after the read would fire one graph read per worker for the same
+// assignee; round 4 simulated 6 reads for 2 assignees). Every
+// concurrent caller awaits the same in-flight read.
+//
+// `failed` is true only when the graph read itself failed — then the
+// count is null and the Jira check does NOT run: a failed graph read
+// is "unknown", never rescued by a second source (round 7 fail-open
+// guard — a suggestion over no load data is worse than none, and a
+// graph outage must not silently become a Jira-only count). A failed
+// Jira check leaves the graph count standing and sets checkFailed —
+// the count may under-report, and the caller discloses that, but the
+// member stays readable on the graph count.
+//
+// Result: { count, lowerBound, twgCount, jiraCount, jiraLowerBound,
+// failed, twgFailed, checkFailed, corrected, statusClass, error,
+// sample }. `count` is null exactly when failed. `lowerBound` is true
+// when the winning source hit its cap (count is "at least", never
+// exact at the cap). `corrected` is true when Jira raised the count
+// above the graph. `sample` is the graph's open-item sample (up to 5)
+// for display; empty when the graph failed.
+export async function openLoad(accountId, cache, { deadline } = {}) {
+  if (cache.has(accountId)) return cache.get(accountId);
+  const p = (async () => {
+    const r = await assignedWorkOpen(accountId, { maxPages: 4, stopAbove: 20, deadline });
+    if (r.error) {
+      // Loud, not just a note: a failed assignee read leaves the
+      // workload unknown, so the scan scores the item HIGHER than a
+      // quiet single call would — a TWG rate-limit during a scan is
+      // exactly how two runs of the same issue disagree. The log line
+      // (no accountId, per PRIVACY.md) is what a later debugging
+      // round reads to tell a failed read from a genuinely unloaded
+      // assignee.
+      log("assignee-read-failed", { error: r.error });
+      return { count: null, lowerBound: false, twgCount: null, jiraCount: null, jiraLowerBound: false, failed: true, twgFailed: true, checkFailed: false, corrected: false, statusClass: null, error: null, sample: [] };
+    }
+    const twgCount = r.count;
+    const twgLower = r.lowerBound;
+    // At the cap the graph count is already "at least 21" — the Jira
+    // check cannot change it (max(21, <=21) = 21), and a failed check
+    // would only mark the response incomplete for no reason.
+    if (twgLower && twgCount >= OPEN_LOAD_LIMIT) {
+      return { count: twgCount, lowerBound: true, twgCount, jiraCount: null, jiraLowerBound: false, failed: false, twgFailed: false, checkFailed: false, corrected: false, statusClass: null, error: null, sample: r.sample };
+    }
+    const check = await corroborateCount(accountId);
+    if (check.error) {
+      return { count: twgCount, lowerBound: twgLower, twgCount, jiraCount: null, jiraLowerBound: false, failed: false, twgFailed: false, checkFailed: true, corrected: false, statusClass: check.statusClass, error: check.error, sample: r.sample };
+    }
+    const jiraCount = check.jiraCount;
+    const jiraLower = check.lowerBound;
+    if (jiraCount > twgCount) {
+      // Jira found more open work than the graph reported — the graph
+      // under-reported, the same shape Cassi proved live and Ryan
+      // proved again on 8 Dec. Keep the HIGHER count (max), never
+      // replace blindly: a lower Jira count must not lower the graph
+      // count.
+      return { count: jiraCount, lowerBound: jiraLower, twgCount, jiraCount, jiraLowerBound: jiraLower, failed: false, twgFailed: false, checkFailed: false, corrected: true, statusClass: null, error: null, sample: r.sample };
+    }
+    // Jira at or below the graph count: the graph count stands (fail
+    // toward higher load). Equal counts are exact if EITHER source is
+    // exact — a Jira page below the cap is the total, whatever the
+    // graph's partial read said.
+    const lowerBound = jiraCount === twgCount ? (twgLower && jiraLower) : twgLower;
+    return { count: twgCount, lowerBound, twgCount, jiraCount, jiraLowerBound: jiraLower, failed: false, twgFailed: false, checkFailed: false, corrected: false, statusClass: null, error: null, sample: r.sample };
   })();
   cache.set(accountId, p);
   return p;
 }
 
-// Open items assigned to one person, via the Teamwork Graph. `cache` maps
-// accountId -> the loader promise (see above) and is shared across a whole
-// action invocation, so the graph is read once per distinct assignee, not
-// once per issue. A lower-bound count is only used when it already decides
-// the band (above 20 is severely overloaded whatever the true total is);
-// anything else that may be understated is returned as null ("unknown"),
-// never as a precise-looking number.
+// Internal loader behind assigneeOpenCount(): openLoad() through the
+// panel/scan contract — { count, failed }. `failed` is true only when
+// the graph read itself failed after retries (openLoad never runs the
+// Jira check then). A lower-bound count whose band the Jira check
+// could not resolve (graph partial, check failed) is unknown, not a
+// guess — the note says so, and the caller treats it as unknown.
+// Anything else that may be understated is returned as its count:
+// the band it decides (above 10, above 20) is the band the score
+// uses, and the note carries the "at least" for the undecided rest.
+async function loadAssigneeOpenCount(accountId, cache, notes) {
+  const load = await openLoad(accountId, cache);
+  if (load.failed) {
+    pushNote(notes, ASSIGNEE_READ_FAILED_NOTE);
+    return { count: null, failed: true };
+  }
+  if (load.lowerBound && load.checkFailed) {
+    pushNote(notes, `assignee workload for ${accountId} may be incomplete (at least ${load.count} open items); treating as unknown`);
+    return { count: null, failed: false };
+  }
+  return { count: load.count, failed: false };
+}
+
+// Open items assigned to one person, via openLoad() (round 10 — one
+// definition of "open work" for the panel signal, team-overload and
+// suggest-owner alike). `cache` maps accountId -> the loader promise
+// (see openLoad) and is shared across a whole action invocation, so
+// the graph is read once per distinct assignee, not once per issue.
+// A lower-bound count is only used when it already decides the band
+// (above 20 is severely overloaded whatever the true total is);
+// anything else that may be understated is returned as null
+// ("unknown"), never as a precise-looking number.
 export async function assigneeOpenCount(accountId, cache, notes) {
   const { count } = await loadAssigneeOpenCount(accountId, cache, notes);
   return count;

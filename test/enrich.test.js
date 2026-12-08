@@ -13,6 +13,15 @@ const daysAgo = (n) => new Date(NOW.getTime() - n * 24 * 60 * 60 * 1000).toISOSt
 // A blocker the search never returns (e.g. B-9) is exercised by the
 // unknown-blocker test below. The Epic E-1 has two child stories, one
 // Done. The Epic has no Confluence remote link.
+// Corroboration fixture (round 10): the Jira count behind
+// `assignee = "<id>" AND statusCategory != Done`, maxResults=21 —
+// jiraOpenCounts maps an accountId to the number of open items Jira
+// returns (0 by default, so the graph count stands unless Jira says
+// more); the fake honours maxResults, so a Jira count above the cap
+// comes back as exactly 21 rows — "at least 21". jiraCheckFails fails
+// every check with 500.
+let jiraOpenCounts = {};
+let jiraCheckFails = false;
 const fakeRequestJira = async (url) => {
   const u = String(url);
   if (u.includes('parent = ')) {
@@ -46,21 +55,42 @@ const fakeRequestJira = async (url) => {
   if (u.includes('/remotelink')) {
     return { ok: true, json: async () => [] };
   }
+  if (u.includes('statusCategory != Done')) {
+    if (jiraCheckFails) return { ok: false, status: 500, json: async () => ({}) };
+    const m = u.match(/assignee = "([^"]+)"/);
+    const maxResults = Number((u.match(/maxResults=(\d+)/) || [])[1] || 21);
+    const n = Math.min(jiraOpenCounts[m?.[1]] ?? 0, maxResults);
+    return { ok: true, json: async () => ({ issues: Array.from({ length: n }, (_, i) => ({ key: `J-${i}` })) }) };
+  }
   return { ok: false, status: 404, json: async () => ({}) };
 };
 
 // Fake Teamwork Graph: the assignee has 12 open items and 2 Done ones.
 // statusCategory is present on every node, as the real query requests it.
+// twgOpenCounts overrides the open count per accountId (default 12);
+// twgFails fails every graph read with the live outage error (the
+// fail-open guard test) — twg() retries transient errors, so the test
+// takes a few seconds of backoff.
 let twgCalls = 0;
-const fakeRequestTeamworkGraph = async () => {
+let twgOpenCounts = {};
+let twgFails = false;
+const fakeRequestTeamworkGraph = async (text, variables) => {
   twgCalls += 1;
+  if (twgFails) {
+    return {
+      status: 200,
+      json: async () => ({ errors: [{ message: 'Permission checks are temporarily unavailable. Please retry after a short delay' }] }),
+    };
+  }
+  const acct = String(variables?.userId || '').split('/').pop();
+  const n = twgOpenCounts[acct] ?? 12;
   return {
     status: 200,
     json: async () => ({
     data: {
       atlassianUserAssignedJiraWorkItems: {
         edges: [
-          ...Array.from({ length: 12 }, (_, i) => ({
+          ...Array.from({ length: n }, (_, i) => ({
             node: { key: `W-${i}`, summary: `work ${i}`, webUrl: `https://x/browse/W-${i}`, status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } },
           })),
           ...Array.from({ length: 2 }, (_, i) => ({
@@ -81,7 +111,7 @@ const fakeRoute = (strings, ...values) => strings.map((s, i) => s + (values[i] ?
 
 mock.module('@forge/api', { exports: { default: fakeApi, route: fakeRoute } });
 
-const { enrichStaleDeps, enrichAndScore, assigneeOpenCount } = await import('../src/enrich.js');
+const { enrichStaleDeps, enrichAndScore, assigneeOpenCount, openLoad } = await import('../src/enrich.js');
 const { scoreIssue } = await import('../src/scoring.js');
 
 describe('enrichStaleDeps', () => {
@@ -167,6 +197,134 @@ describe('assigneeOpenCount', () => {
     assert.equal(b, 12);
     assert.equal(twgCalls - before, 1);
     assert.deepEqual(notes, []);
+  });
+});
+
+describe('openLoad (round 10)', () => {
+  // One definition of "open work" for the panel signal, team-overload
+  // and suggest-owner alike: max(Teamwork Graph, Jira), capped at 21.
+  const cleanIssue = (accountId) => ({
+    key: 'A-3', status: 'In Progress', statusCategory: 'indeterminate', issueType: 'Story',
+    priority: 'Medium', assignee: { accountId, displayName: 'A' }, testPlan: true,
+    description: 'Test plan: run it', blockedBy: [], updated: daysAgo(1),
+    subtasks: { total: 0, done: 0 },
+  });
+
+  it('returns max of both sources: a graph 12 with Jira 15 reads 15', async () => {
+    const cache = new Map();
+    jiraOpenCounts = { 'u-1': 15 };
+    try {
+      const load = await openLoad('u-1', cache);
+      assert.equal(load.count, 15);
+      assert.equal(load.twgCount, 12);
+      assert.equal(load.jiraCount, 15);
+      assert.equal(load.corrected, true);
+      assert.equal(load.lowerBound, false);
+      assert.equal(load.failed, false);
+      assert.equal(await assigneeOpenCount('u-1', cache, []), 15);
+    } finally {
+      jiraOpenCounts = {};
+    }
+  });
+
+  it('a lower Jira count never lowers the graph count (max, fail toward higher load)', async () => {
+    const cache = new Map();
+    jiraOpenCounts = { 'u-1': 1 };
+    try {
+      const load = await openLoad('u-1', cache);
+      assert.equal(load.count, 12);
+      assert.equal(load.corrected, false);
+      assert.equal(load.jiraCount, 1);
+    } finally {
+      jiraOpenCounts = {};
+    }
+  });
+
+  it('cap 21: Jira 20 is exact, Jira 25 is "at least 21" — both bands decidable', async () => {
+    // 20 decides the overloaded band (11–20, -10); 21 at the cap
+    // decides the severely-overloaded band (21+, -15). Never an
+    // exact count at the cap.
+    const cacheA = new Map();
+    const cacheB = new Map();
+    jiraOpenCounts = { 'u-20': 20, 'u-25': 25 };
+    try {
+      const a = await openLoad('u-20', cacheA);
+      assert.equal(a.count, 20);
+      assert.equal(a.lowerBound, false);
+      const b = await openLoad('u-25', cacheB);
+      assert.equal(b.count, 21);
+      assert.equal(b.lowerBound, true);
+      assert.equal(b.corrected, true);
+    } finally {
+      jiraOpenCounts = {};
+    }
+  });
+
+  it('a graph-light but Jira-heavy assignee now triggers the overload deduction in the panel signal', async () => {
+    // Round 10, live shape: the graph said 3, Jira sees 15 — the
+    // panel used to score 100 (no deduction on a graph-only 3) while
+    // suggest-owner showed 15 for the same person. Now the score
+    // reads 90 (-10, 11–20 band) from the same openLoad().
+    twgOpenCounts = { a: 3 };
+    jiraOpenCounts = { a: 15 };
+    try {
+      const r = await enrichAndScore(cleanIssue('a'), { notes: [], now: NOW });
+      assert.equal(r.score, 90);
+      assert.match(r.reasons.join(' '), /Assignee has 11-20 open items/);
+    } finally {
+      twgOpenCounts = {};
+      jiraOpenCounts = {};
+    }
+  });
+
+  it('a Jira count above 20 pushes the deduction to the severe band', async () => {
+    // Same shape, Jira 25: capped at 21, "at least 21" — the 21+
+    // band (-15) is decidable, so the score reads 85, not 90.
+    twgOpenCounts = { a: 3 };
+    jiraOpenCounts = { a: 25 };
+    try {
+      const r = await enrichAndScore(cleanIssue('a'), { notes: [], now: NOW });
+      assert.equal(r.score, 85);
+      assert.match(r.reasons.join(' '), /Assignee has 21\+ open items/);
+    } finally {
+      twgOpenCounts = {};
+      jiraOpenCounts = {};
+    }
+  });
+
+  it('a failed graph read is unknown, never rescued by the Jira check', async () => {
+    // Round 7 fail-open guard, kept by openLoad: when the graph
+    // fails, the count is null and the Jira check does NOT run — a
+    // graph outage must not silently become a Jira-only count.
+    const notes = [];
+    const cache = new Map();
+    twgFails = true;
+    try {
+      const load = await openLoad('u-1', cache);
+      assert.equal(load.count, null);
+      assert.equal(load.failed, true);
+      assert.equal(await assigneeOpenCount('u-1', cache, notes), null);
+      assert.match(notes.join(' '), /assignee workload could not be read/);
+    } finally {
+      twgFails = false;
+    }
+  });
+
+  it('a failed Jira check keeps the graph count and flags it unverified', async () => {
+    // The graph count stands (the member stays readable on it), but
+    // checkFailed says it may under-report — the caller discloses
+    // that, never a guess.
+    const cache = new Map();
+    jiraCheckFails = true;
+    try {
+      const load = await openLoad('u-1', cache);
+      assert.equal(load.count, 12);
+      assert.equal(load.checkFailed, true);
+      assert.equal(load.failed, false);
+      assert.equal(await assigneeOpenCount('u-1', cache, []), 12);
+    } finally {
+      jiraCheckFails = false;
+    }
   });
 });
 
