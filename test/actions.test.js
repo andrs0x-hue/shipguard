@@ -62,10 +62,18 @@ let twgMembersFailTeams = new Set();
 // a second page, and the second page errors — twgAll then returns
 // ok:true with complete:false, and the caller must note it.
 let twgTeamsPageFails = false;
+// Partial member lists: same shape for teamMembers — the first page
+// claims a second page exists, which errors. Lets a test drive the
+// "roster empty after the filter on a partial list" headline (round 8).
+let twgMembersPageFails = false;
 // Zero-count corroboration fixture: accountIds whose Jira check returns an
 // open item (the graph's 0 was wrong), and a global failure flag.
+// twgCorroborationChecked records every id the corroboration branch was
+// actually asked about, so tests can prove every displayed candidate was
+// checked (round 8) — and that a rejected id never reached JQL at all.
 let twgCorroborationContradicts = new Set();
 let twgCorroborationFails = false;
+let twgCorroborationChecked = new Set();
 
 // A clean, shippable search row: In Progress, owned, test plan, fresh.
 const searchIssue = (key, { assignee = { accountId: 'a-1', displayName: 'Ana', active: true } } = {}) => ({
@@ -217,6 +225,7 @@ const fakeRequestJira = async (url) => {
     // graph missed) or the global failure flag is set.
     const corroborated = d.match(/assignee = "([^"]+)"/);
     if (corroborated) {
+      twgCorroborationChecked.add(corroborated[1]);
       if (twgCorroborationFails) return { ok: false, status: 500, json: async () => ({}) };
       if (twgCorroborationContradicts.has(corroborated[1])) return { ok: true, json: async () => ({ issues: [searchIssue('W-0')] }) };
       return { ok: true, json: async () => ({ issues: [] }) };
@@ -302,6 +311,11 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
     if (twgMembersFailTeams.has(variables?.teamAri)) {
       return { status: 200, json: async () => ({ errors: [{ message: 'boom', extensions: { classification: 'ERROR' } }] }) };
     }
+    if (twgMembersPageFails && variables?.after) {
+      // The second page errors: twgAll returns ok:true with
+      // complete:false and the members from page one.
+      return { status: 200, json: async () => ({ errors: [{ message: 'boom', extensions: { classification: 'ERROR' } }] }) };
+    }
     const roster = twgMembersByTeam.get(variables?.teamAri) || twgMembers;
     return {
       status: 200,
@@ -309,7 +323,9 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
         data: {
           atlassianTeamMembers: {
             edges: twgNoMembers ? [] : roster.map((m) => ({ node: { accountId: m.accountId, name: m.name } })),
-            pageInfo: { hasNextPage: false, endCursor: null },
+            // With the partial-pages fixture on, the first page claims
+            // a second page exists (which errors above).
+            pageInfo: twgMembersPageFails ? { hasNextPage: true, endCursor: 'cur-1' } : { hasNextPage: false, endCursor: null },
           },
         },
       }),
@@ -1070,6 +1086,56 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
+  it('every displayed 0 is corroborated: a second false zero flips and the tie recomputes from the verified set', async () => {
+    // Round 8 (the corroboration hole): the old loop stopped at the
+    // first clean 0 — the suggested candidate — so the other displayed
+    // 0s were never checked, and "tied at 0 with 4 others" rested on
+    // the same uncorroborated zeros Cassi proved can be false. Here
+    // Cassi AND Emma both read 0 in the graph but Jira contradicts
+    // both: Emma must flip out of the displayed list too, and the tie
+    // must count only the verified 0s.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Andre Andrs' },
+      { accountId: 'm-2', name: 'Max Taylor' },
+      { accountId: 'm-3', name: 'config-fy26-bot' },
+      { accountId: 'm-4', name: 'Emma Paris' },
+      { accountId: 'm-5', name: 'Jennifer Evans' },
+      { accountId: 'm-6', name: 'Kevin Campbell' },
+      { accountId: 'm-7', name: 'Cassi Owens' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 0, 'm-3': 0, 'm-4': 0, 'm-5': 0, 'm-6': 0, 'm-7': 0 };
+    twgCorroborationContradicts = new Set(['m-7', 'm-4']);
+    twgCorroborationChecked.clear();
+    try {
+      const r = await ask('MOBL-70');
+      // The bot is still the suggestion: its bulk record is
+      // atlassian+active, so the filter cannot see it — pinned by the
+      // premise test above, not this one.
+      assert.equal(r.suggestion.name, 'config-fy26-bot');
+      // Emma flipped out of the displayed list (the hole: the old code
+      // never checked her); Cassi stays out; Max stays in.
+      assert.equal(r.candidates.find((c) => c.name === 'Emma Paris'), undefined);
+      assert.equal(r.candidates.find((c) => c.name === 'Cassi Owens'), undefined);
+      assert.equal(r.candidates.find((c) => c.name === 'Max Taylor')?.openCount, 0);
+      assert.match(r.headline, /5 members checked/);
+      // The tie counts only verified 0s: config + Jennifer + Kevin +
+      // Max = 4 verified at 0, so "tied at 0 with 3 others" — not 5.
+      assert.equal(r.suggestion.tiedAtLowest, 3);
+      assert.match(r.suggestion.line, /tied at 0 with 3 others/);
+      // And every displayed 0 was actually checked, not just the first:
+      // the sequential loop checked Cassi + config, the parallel pass
+      // checked Emma, Jennifer, Kevin and Max.
+      for (const id of ['m-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7']) {
+        assert.ok(twgCorroborationChecked.has(id), `expected ${id} to be corroborated`);
+      }
+      assert.match(r.notes.join(' '), /Emma Paris was skipped: Jira shows open work the Teamwork Graph missed/);
+    } finally {
+      twgCorroborationContradicts = new Set();
+      twgCorroborationChecked.clear();
+      resetMembers();
+    }
+  });
+
   it('all 0-count candidates contradicted: no suggestion, honest headline', async () => {
     twgCounts = { 'm-1': 0, 'm-2': 0 };
     twgCorroborationContradicts = new Set(['m-1', 'm-2']);
@@ -1101,14 +1167,84 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
-  it('an empty member list is "could not be read", never a suggestion from nobody', async () => {
+  it('a malicious accountId never reaches JQL: validation fails the check, candidate kept, incomplete flagged', async () => {
+    // Round 8: JQL is built by interpolation, so the id is validated
+    // against a safe pattern before the query is built — a quote or a
+    // space in the id must fail the check, never a JQL string. The
+    // checked-set proves the id never reached the search at all.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'x" OR 1=1 --', name: 'Mallory' },
+    ];
+    twgCounts = { 'm-1': 12, 'x" OR 1=1 --': 0 };
+    twgCorroborationChecked.clear();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Mallory');
+      assert.equal(r.incomplete, true);
+      assert.equal(twgCorroborationChecked.has('x" OR 1=1 --'), false);
+      assert.match(r.notes.join(' '), /Mallory's workload could not be corroborated against Jira \(invalid accountId\)/);
+      assert.match(r.headline, /could not verify the workload against Jira/);
+    } finally {
+      twgCorroborationChecked.clear();
+      resetMembers();
+    }
+  });
+
+  it('a realistic accountId with a colon passes validation', async () => {
+    // Round 8: real Atlassian accountIds look like
+    // "712020:151070dc-..." — the safe pattern must accept ':' or
+    // every real user would fail corroboration.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: '712020:abc-def-123', name: 'Rae' },
+    ];
+    twgCounts = { 'm-1': 12, '712020:abc-def-123': 0 };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Rae');
+      assert.equal(r.incomplete, false);
+      assert.doesNotMatch(r.headline, /could not verify the workload against Jira/);
+    } finally {
+      resetMembers();
+    }
+  });
+
+  it('an empty member list is "could not be read (the team came back empty)", never a suggestion from nobody', async () => {
+    // Round 8: the empty-team wording must differ from the roster
+    // going empty AFTER the bot/inactive filter — a team with no
+    // members at all is a different fact from members existing but
+    // none eligible.
     twgNoMembers = true;
     try {
       const r = await ask('MOBL-70');
       assert.equal(r.suggestion, null);
-      assert.match(r.headline, /Members of Team Pulse could not be read\./);
+      assert.match(r.headline, /Members of Team Pulse could not be read \(the team came back empty\)\./);
+      assert.doesNotMatch(r.headline, /No active members/);
     } finally {
       twgNoMembers = false;
+    }
+  });
+
+  it('a roster empty after the filter on a partial list says so, not "the team came back empty"', async () => {
+    // Round 8: members exist but none is eligible (all app-type), and
+    // the member list is partial — so unusability cannot be concluded
+    // and the headline must not read as the empty-team case.
+    twgMembersPageFails = true;
+    twgBulkOverrides = {
+      'm-1': { accountType: 'app', active: true },
+      'm-2': { accountType: 'app', active: true },
+    };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /Members of Team Pulse could not be read \(no eligible members in the partial list\)\./);
+      assert.doesNotMatch(r.headline, /the team came back empty/);
+      assert.doesNotMatch(r.headline, /No active members/);
+    } finally {
+      twgMembersPageFails = false;
+      twgBulkOverrides = {};
+      resetMembers();
     }
   });
 

@@ -726,7 +726,19 @@ async function resolveMemberTypes(accountIds) {
 // item where the Teamwork Graph said 0. Only 0-count candidates are
 // checked — a non-zero count is not contradicted by Jira returning an
 // item. Never throws.
+//
+// AccountIds come from the Teamwork Graph, but JQL is still built by
+// string interpolation — validate the id against a safe pattern first
+// so a hostile or malformed value can never break out of the quoted
+// literal (round 8). Atlassian accountIds are alphanumerics plus ':'
+// '.' '_' '-' (e.g. "712020:151070dc-a267-499e-971d-ea19a69b41b7").
+// Anything else fails the check like a failed read: the candidate is
+// kept and the response is flagged incomplete, never guessed.
+const SAFE_ACCOUNT_ID = /^[A-Za-z0-9:._-]+$/;
 async function corroborateZero(accountId) {
+  if (!SAFE_ACCOUNT_ID.test(String(accountId ?? ""))) {
+    return { contradicted: false, error: "invalid accountId" };
+  }
   const jql = `assignee = "${accountId}" AND statusCategory != Done`;
   const res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=1&fields=key`);
   if (!res.ok) return { contradicted: false, error: `Jira search failed (${res.status})` };
@@ -956,11 +968,14 @@ export async function suggestOwner(payload) {
     // suggestion from nobody — the same fail-open as team-overload
     // (round 6): with no members the rows would be empty and the
     // headline would claim no owner can be suggested on evidence of
-    // nobody at all.
+    // nobody at all. The wording says the team came back empty, so
+    // it cannot be confused with the roster going empty AFTER the
+    // bot/inactive filter (round 8) — a team with no members at all
+    // is a different fact from members existing but none eligible.
     if (mRes.nodes.length === 0) {
       logTeamDiag(entry.source);
       logOutcome(entry.team.name, false, 0, 0);
-      return { ...base, headline: `Members of ${entry.team.name} could not be read. ${visibility}`, team: entry.team.name, suggestion: null, candidates: [], notes };
+      return { ...base, headline: `Members of ${entry.team.name} could not be read (the team came back empty). ${visibility}`, team: entry.team.name, suggestion: null, candidates: [], notes };
     }
 
     // Bots and inactive accounts are never suggested: a bot with 0 open
@@ -999,9 +1014,15 @@ export async function suggestOwner(payload) {
     if (skipped.length > 0) pushNote(notes, `${skipped.length} member${skipped.length > 1 ? "s" : ""} skipped (bot, inactive, or unverifiable accounts cannot be suggested as owners)`);
     if (eligibleMembers.length === 0) {
       if (!mRes.complete) {
+        // The roster went empty AFTER the bot/inactive filter, on a
+        // list a failed page left partial — members missing from it
+        // could include an eligible one, so unusability cannot be
+        // concluded. The wording must not collide with "the team came
+        // back empty" above (no members at all): the roster here is
+        // not empty, only the eligible subset of a partial list is.
         logTeamDiag(entry.source);
         logOutcome(entry.team.name, false, 0, 0);
-        return { ...base, headline: `Members of ${entry.team.name} could not be read. ${visibility}`, team: entry.team.name, suggestion: null, candidates: [], notes };
+        return { ...base, headline: `Members of ${entry.team.name} could not be read (no eligible members in the partial list). ${visibility}`, team: entry.team.name, suggestion: null, candidates: [], notes };
       }
       triedUnusable.push(entry.team.name);
       continue;
@@ -1085,10 +1106,20 @@ export async function suggestOwner(payload) {
   // needs no check — Jira returning an item does not contradict it. A
   // failed check keeps the candidate and flags the response incomplete
   // instead of guessing.
+  //
+  // Two sets track what the checks below establish, so the tie wording
+  // can count only verified counts (round 8): checkedIds is every id
+  // corroborateZero was called for (a failed check is never retried);
+  // verifiedZeroIds is the subset whose 0 came back clean. A 0 that
+  // was never corroborated must not inflate a tie — Cassi proved a
+  // TWG 0 can be false.
   let incomplete = failedReads > 0 || Boolean(selfRow.incomplete);
   let corroborationFailed = false;
+  const checkedIds = new Set();
+  const verifiedZeroIds = new Set();
   for (const row of rows.filter((r) => !r.unreadable && !r.overLimit)) {
     if (row.openCount !== 0) break;
+    checkedIds.add(row.accountId);
     const check = await corroborateZero(row.accountId);
     if (check.error) {
       pushNote(notes, `${row.name}'s workload could not be corroborated against Jira (${check.error}); the suggestion may be incomplete`);
@@ -1096,14 +1127,59 @@ export async function suggestOwner(payload) {
       corroborationFailed = true;
       break;
     }
-    if (!check.contradicted) break;
+    if (!check.contradicted) {
+      verifiedZeroIds.add(row.accountId);
+      break;
+    }
     row.unverified = true;
     row.openCount = null;
     row.line = `${row.name} — workload could not be verified`;
     pushNote(notes, `${row.name} was skipped: Jira shows open work the Teamwork Graph missed`);
   }
 
-  // Re-sort after the flip above: corroboration changes a 0 to null,
+  // Round 8 (the corroboration hole): the loop above stops at the
+  // first clean 0 — the suggested candidate — so the other displayed
+  // 0s were never checked, and "tied at 0 with N others" rested on
+  // the same uncorroborated zeros Cassi proved can be false. Now
+  // corroborate EVERY displayed 0-count candidate concurrently (five
+  // maxResults=1 queries run in parallel — they cost little), flip
+  // contradicted ones with the same re-sort, and repeat while a flip
+  // promotes a new uncorroborated 0 into the displayed five. A failed
+  // check keeps the candidate and flags the response incomplete,
+  // exactly as the sequential loop does. Displayed means the top 5
+  // after the sort — the rows the agent actually shows.
+  for (;;) {
+    rows.sort(byLoad);
+    const pending = rows.slice(0, 5).filter((r) => !r.unreadable && !r.overLimit && r.openCount === 0 && !checkedIds.has(r.accountId));
+    if (pending.length === 0) break;
+    const results = await Promise.all(pending.map(async (row) => ({ row, check: await corroborateZero(row.accountId) })));
+    let flipped = false;
+    for (const { row, check } of results) {
+      checkedIds.add(row.accountId);
+      if (check.error) {
+        pushNote(notes, `${row.name}'s workload could not be corroborated against Jira (${check.error}); the suggestion may be incomplete`);
+        incomplete = true;
+        corroborationFailed = true;
+        continue;
+      }
+      if (!check.contradicted) {
+        verifiedZeroIds.add(row.accountId);
+        continue;
+      }
+      row.unverified = true;
+      row.openCount = null;
+      row.line = `${row.name} — workload could not be verified`;
+      pushNote(notes, `${row.name} was skipped: Jira shows open work the Teamwork Graph missed`);
+      flipped = true;
+    }
+    if (!flipped) break;
+    // A flip re-sorts the row last, which can promote a new
+    // uncorroborated 0 into the displayed five — loop and check it.
+    // The loop always terminates: every pass checks at least one new
+    // id, and there are only as many members as the roster holds.
+  }
+
+  // Re-sort after the flips above: corroboration changes a 0 to null,
   // which moves that row last — without this, the flipped member keeps
   // the top-5 slot its old 0 earned and pushes a real candidate out of
   // the displayed list. Live 8 Dec (round 8): Cassi flipped, Max (0
@@ -1124,8 +1200,18 @@ export async function suggestOwner(payload) {
   // Ties: several members can share the lowest count — the pick is
   // deterministic (alphabetical, see the sort above), but the
   // suggestion line must say so instead of presenting an arbitrary
-  // first pick as uniquely lowest.
-  const tiedAtLowest = suggestion ? underLimit.filter((r) => r.openCount === suggestion.openCount).length - 1 : 0;
+  // first pick as uniquely lowest. Ties count only among VERIFIED
+  // counts (round 8): a 0 that was never corroborated must not
+  // inflate the tie — Cassi proved a TWG 0 can be false. Non-zero
+  // counts need no check (Jira returning an item does not contradict
+  // them); a 0 counts only if corroborateZero ran clean for it. And
+  // when the suggestion's own 0 was never verified (its check failed),
+  // there is no tie to claim at all — the headline already discloses
+  // the verification gap.
+  const isVerifiedCount = (r) => r.openCount !== 0 || verifiedZeroIds.has(r.accountId);
+  const tiedAtLowest = suggestion && isVerifiedCount(suggestion)
+    ? underLimit.filter((r) => r.openCount === suggestion.openCount && isVerifiedCount(r)).length - 1
+    : 0;
   const suggestionOut = suggestion ? {
     name: suggestion.name,
     accountId: suggestion.accountId,
