@@ -539,15 +539,53 @@ export async function teamOverload(payload) {
 }
 
 // The asker's or reporter's first visible team, via the same
-// team-membership path teamOverload uses. Returns { team, error } and
-// never touches notes — the caller decides whether a failed read is
+// team-membership path teamOverload uses. Returns { team, count, error }
+// and never touches notes — the caller decides whether a failed read is
 // worth a note (a reporter read that fails while the asker fallback
 // succeeds is one note, not a headline).
+//
+// An empty result is RETRIED, not believed at once: the Teamwork Graph
+// can answer a rate-limited call with zero rows and no error (see
+// twg.js), which reads exactly like "this person has no teams" — and
+// live, suggest-owner once answered "could not find a team" for a user
+// team-overload finds teams for, four times in a row, while the old code
+// logged nothing on that path so the run could not say whether the
+// reporter id, the asker id, or the graph call was at fault. So an empty
+// first page is treated as "could not read" and retried twice before the
+// function concludes the user has no visible teams. A user with
+// genuinely no teams costs two extra fast calls; a rate-limited user
+// gets their teams. A failed call (ok:false) is NOT retried here —
+// twg() already retries transient errors internally, and a hard error
+// is reported as an error, never silently re-read as empty.
 async function teamFor(accountId) {
-  const res = await twgAll("userTeams", Q.userTeams, { userId: userAri(accountId) }, "atlassianUserInTeams");
-  if (!res.ok) return { team: null, error: res.error };
-  const teams = res.nodes.map((t) => ({ id: t.id, name: t.displayName }));
-  return { team: teams.length > 0 ? teams[0] : null, error: null };
+  for (let attempt = 0; ; attempt++) {
+    const res = await twgAll("userTeams", Q.userTeams, { userId: userAri(accountId) }, "atlassianUserInTeams");
+    if (!res.ok) return { team: null, count: -1, error: res.error };
+    const teams = res.nodes.map((t) => ({ id: t.id, name: t.displayName }));
+    if (teams.length > 0) return { team: teams[0], count: teams.length, error: null };
+    if (attempt >= 2) return { team: null, count: 0, error: null };
+    await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+  }
+}
+
+// The person asking, for the team fallback: Rovo puts the chatting user
+// in payload.context.accountId (the same source teamOverload uses). If
+// that is absent, the suggest-owner fallback would silently never run —
+// team-overload errors loudly in that case, suggest-owner used to fall
+// through to the no-team headline — so resolve the asker from Jira
+// itself (GET /rest/api/3/myself, read:jira-user scope, already held)
+// instead of guessing. Returns { accountId, fromContext }.
+async function askerIdForSuggest(payload) {
+  const ctx = askerOf(payload);
+  if (ctx) return { accountId: ctx, fromContext: true };
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/myself`);
+    if (res.ok) {
+      const me = await res.json();
+      if (me?.accountId) return { accountId: me.accountId, fromContext: false };
+    }
+  } catch { /* fall through to null */ }
+  return { accountId: null, fromContext: false };
 }
 
 // Action 5: who should own this unowned issue?
@@ -617,24 +655,61 @@ export async function suggestOwner(payload) {
   // with the people who filed and work on this item. When the reporter
   // has no visible team, fall back to the asker's teams (same path
   // teamOverload uses) — the asker is usually on the same team.
+  //
+  // Diagnostic note (Dec 8): this block once answered "could not find a
+  // team" for a user team-overload finds teams for, and logged nothing on
+  // that path — so the run could not say whether the reporter id, the
+  // asker id, or the graph call was at fault. The suggest-team line below
+  // records booleans and counts only (no accountIds or names, per
+  // PRIVACY.md): reporterHasId / askerHasId / sameId say which ids the
+  // lookups ran with, reporterTeams / askerTeams say what each lookup
+  // found (-1 = the call errored), and the *Err fields carry the error.
+  // The no-team return below also logs a suggest-owner outcome line, so
+  // a failed suggestion is visible in forge logs like a successful one.
   const reporter = issue.reporter;
+  const reporterId = reporter?.accountId || null;
   let team = null;
-  let reporterError = null;
-  if (reporter?.accountId) {
-    ({ team, error: reporterError } = await teamFor(reporter.accountId));
+  let reporterCount = -1;
+  let reporterErr = null;
+  if (reporterId) {
+    const r = await teamFor(reporterId);
+    team = r.team;
+    reporterCount = r.error ? -1 : r.count;
+    reporterErr = r.error;
   }
+  let askerId = null;
+  let askerCount = -1;
+  let askerErr = null;
+  let askerFromContext = true;
   if (!team) {
-    const askerId = askerOf(payload);
-    const askerRes = askerId ? await teamFor(askerId) : { team: null, error: null };
-    team = askerRes.team;
-    if (team && reporterError) notes.push(`reporter's teams could not be read (${reporterError}); used your teams instead`);
+    ({ accountId: askerId, fromContext: askerFromContext } = await askerIdForSuggest(payload));
+    if (askerId) {
+      const a = await teamFor(askerId);
+      team = a.team;
+      askerCount = a.error ? -1 : a.count;
+      askerErr = a.error;
+      if (team && reporterErr) notes.push(`reporter's teams could not be read (${reporterErr}); used your teams instead`);
+    }
   }
+  log("suggest-team", {
+    key,
+    reporterHasId: Boolean(reporterId),
+    askerHasId: Boolean(askerId),
+    askerFromContext,
+    sameId: Boolean(reporterId) && reporterId === askerId,
+    reporterTeams: reporterCount,
+    reporterErr,
+    askerTeams: askerCount,
+    askerErr,
+  });
   if (!team) {
+    log("suggest-owner", { ms: Date.now() - t0, key, team: null, suggested: false, candidates: 0, failedReads: 0, notes: notes.length });
     return { ...base, headline: `Could not find a team for ${reporter?.displayName || key} to suggest an owner from. ${visibility}`, team: null, suggestion: null, candidates: [], notes };
   }
 
   const membersRes = await twgAll("teamMembers", Q.teamMembers, { teamAri: team.id }, "atlassianTeamMembers");
   if (!membersRes.ok) {
+    log("suggest-owner", { ms: Date.now() - t0, key, team: team.name, suggested: false, candidates: 0, failedReads: 0, notes: notes.length });
     return { ...base, headline: `Members of ${team.name} could not be read. ${visibility}`, team: team.name, suggestion: null, candidates: [], notes };
   }
   if (!membersRes.complete) notes.push("member list may be incomplete");

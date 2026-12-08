@@ -10,4 +10,6 @@
 // Scheme: YYYYMMDD-r<N>, where <N> counts the round-5+ deploys that day
 // (r5, r5.1, r5.2, ...). Bump the trailing segment on every deploy and
 // record the new value in GOAL.md. It is a deployment label, not a secret.
-export const BUILD_ID = "20261207-r5.2";
+// The date part rolls over with the deploy date: r5.2 was 2026-12-07,
+// r5.3 is the first deploy of 2026-12-08.
+export const BUILD_ID = "20261208-r5.3";

@@ -28,6 +28,10 @@ let twgCounts = { 'm-1': 12, 'm-2': 12 };
 let twgNoTeams = false;
 let twgNoTeamsFor = new Set();
 let twgFailUsers = new Set();
+// One-shot empty team lists: the first userTeams call for an accountId in
+// this set returns empty edges, later calls return teams — the shape of a
+// rate-limited first read that the teamFor retry must ride out.
+let twgEmptyTeamsOnce = new Set();
 
 // A clean, shippable search row: In Progress, owned, test plan, fresh.
 const searchIssue = (key, { assignee = { accountId: 'a-1', displayName: 'Ana', active: true } } = {}) => ({
@@ -87,6 +91,11 @@ const fakeRequestJira = async (url) => {
     return serverInfoOk
       ? { ok: true, json: async () => ({ baseUrl: 'https://demo.atlassian.net' }) }
       : { ok: false, status: 500, json: async () => ({}) };
+  }
+  if (u.includes('/myself')) {
+    // The current user, for the suggest-owner asker fallback when Rovo
+    // supplies no accountId in the payload context.
+    return { ok: true, json: async () => ({ accountId: 'asker-1', displayName: 'Asker' }) };
   }
   if (u.includes('/issue/MOBL-1')) {
     return { ok: true, json: async () => blockingSelfIssue() };
@@ -165,6 +174,21 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
   const acct = String(variables?.userId || '').split('/').pop();
   if (t.includes('atlassianUserInTeams')) {
     if (twgNoTeams || twgNoTeamsFor.has(acct)) {
+      return {
+        status: 200,
+        json: async () => ({
+          data: {
+            atlassianUserInTeams: {
+              edges: [],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        }),
+      };
+    }
+    if (twgEmptyTeamsOnce.has(acct)) {
+      // One transient empty read, then teams — consumed on first use.
+      twgEmptyTeamsOnce.delete(acct);
       return {
         status: 200,
         json: async () => ({
@@ -517,6 +541,85 @@ describe('suggestOwner (Dec 8)', () => {
       twgNoTeamsFor = new Set();
       resetMembers();
     }
+  });
+
+  it('reporter and asker are the same person: the reporter lookup finds their team', async () => {
+    // Dec 8 live shape the old fallback test missed: the reporter and the
+    // asker are the SAME accountId (Andre reported MOBL-70 and asked about
+    // it), so the reporter-first lookup itself must return their team —
+    // the fallback to a different id never comes into play.
+    fourMembers();
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', context: { accountId: 'rep-1' } });
+      assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.suggestion.name, 'Bo');
+    } finally {
+      resetMembers();
+    }
+  });
+
+  it('an empty userTeams result is retried before concluding no teams', async () => {
+    // Dec 8 live bug: suggest-owner answered "could not find a team" for
+    // a user team-overload finds teams for. A rate-limited Teamwork Graph
+    // call can come back with zero rows and no error, which reads exactly
+    // like "this person has no teams" — teamFor must retry an empty
+    // result before believing it.
+    fourMembers();
+    twgEmptyTeamsOnce = new Set(['rep-1']);
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.suggestion.name, 'Bo');
+    } finally {
+      twgEmptyTeamsOnce = new Set();
+      resetMembers();
+    }
+  });
+
+  it('falls back to /rest/api/3/myself when Rovo supplies no accountId', async () => {
+    // team-overload errors loudly when context.accountId is absent, but
+    // suggest-owner used to fall through silently to the no-team headline
+    // — the asker fallback never ran. The asker is resolved from Jira
+    // itself instead when the payload carries no accountId.
+    fourMembers();
+    twgNoTeamsFor = new Set(['rep-1']);
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', context: {} });
+      assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.suggestion.name, 'Bo');
+    } finally {
+      twgNoTeamsFor = new Set();
+      resetMembers();
+    }
+  });
+
+  it('the no-team outcome is logged, like a successful suggestion', async () => {
+    // Dec 8 live bug, second half: the no-team early return logged
+    // nothing, so the run could not say whether the reporter id, the
+    // asker id, or the graph call was at fault. Both the outcome line
+    // and the team-resolution diagnostics must appear.
+    twgNoTeams = true;
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...args) => { lines.push(args.join(' ')); };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+    } finally {
+      console.log = origLog;
+      twgNoTeams = false;
+    }
+    const logged = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const outcome = logged.find((o) => o.shipguard === 'suggest-owner');
+    assert.ok(outcome, 'expected a suggest-owner log line');
+    assert.equal(outcome.suggested, false);
+    const diag = logged.find((o) => o.shipguard === 'suggest-team');
+    assert.ok(diag, 'expected a suggest-team log line');
+    assert.equal(diag.reporterHasId, true);
+    assert.equal(diag.askerHasId, true);
+    assert.equal(diag.sameId, false);
+    assert.equal(diag.reporterTeams, 0);
+    assert.equal(diag.askerTeams, 0);
   });
 
   it('counts come from the same assignedWorkOpen() the overload path uses', async () => {
