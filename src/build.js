@@ -12,4 +12,4 @@
 // record the new value in GOAL.md. It is a deployment label, not a secret.
 // The date part rolls over with the deploy date: r5.2 was 2026-12-07,
 // r5.3 is the first deploy of 2026-12-08.
-export const BUILD_ID = "20261208-r5.3";
+export const BUILD_ID = "20261208-r5.4";

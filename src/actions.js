@@ -478,17 +478,26 @@ export async function teamOverload(payload) {
   const askerId = askerOf(payload);
   if (!askerId) return { error: "I could not tell who is asking. Give me a team name." };
 
-  // Find the team: the asker's teams, filtered by name when one was given.
-  const teamsRes = await twgAll("userTeams", Q.userTeams, { userId: userAri(askerId) }, "atlassianUserInTeams");
-  if (!teamsRes.ok) return { error: `teams could not be read: ${teamsRes.error}` };
-  let teams = teamsRes.nodes.map((t) => ({ id: t.id, name: t.displayName }));
-  if (asked) teams = teams.filter((t) => t.name.toLowerCase().includes(asked.toLowerCase()));
-  if (teams.length === 0) return { error: asked ? `No team matching "${asked}" found among your teams.` : "You do not belong to any Atlassian team I can see." };
-  const team = teams[0];
+  // Find the team through the same teamFor() suggest-owner uses: an
+  // empty first read is retried, never believed at once (round 6 — the
+  // overload path shared the latent empty-read handling). The list is
+  // deterministically sorted by team id, so a named team always
+  // resolves to the same one.
+  const { teams, error: teamsErr } = await teamFor(askerId);
+  if (teamsErr) return { error: `teams could not be read: ${teamsErr}` };
+  let pool = teams;
+  if (asked) pool = pool.filter((t) => t.name.toLowerCase().includes(asked.toLowerCase()));
+  if (pool.length === 0) return { error: asked ? `No team matching "${asked}" found among your teams.` : "You do not belong to any Atlassian team I can see." };
+  const team = pool[0];
 
   const membersRes = await twgAll("teamMembers", Q.teamMembers, { teamAri: team.id }, "atlassianTeamMembers");
   if (!membersRes.ok) return { error: `members of ${team.name} could not be read: ${membersRes.error}` };
   if (!membersRes.complete) notes.push("member list may be incomplete");
+  // An empty member list with no error is "could not read", never
+  // "nobody is overloaded (0 members checked)" — the fail-open Claude
+  // caught in round 6: rows would be empty and the headline would
+  // claim nobody is above the limit on evidence of nobody at all.
+  if (membersRes.nodes.length === 0) return { error: `members of ${team.name} could not be read (the team came back empty).` };
 
   const rows = [];
   let failedReads = 0;
@@ -538,33 +547,43 @@ export async function teamOverload(payload) {
   return { build: BUILD_ID, headline, team: team.name, members: rows, notes };
 }
 
-// The asker's or reporter's first visible team, via the same
-// team-membership path teamOverload uses. Returns { team, count, error }
-// and never touches notes — the caller decides whether a failed read is
-// worth a note (a reporter read that fails while the asker fallback
-// succeeds is one note, not a headline).
+// The asker's or reporter's visible teams, via the same
+// team-membership path teamOverload uses. Returns { teams, team, count,
+// error }: `teams` is the FULL list, sorted deterministically by team
+// id — the old code took whichever team the graph returned first, so a
+// reporter in 20 teams got an arbitrary one, and asking twice could
+// give two different teams; `team` is teams[0] for callers that only
+// need one; `count` is teams.length (-1 when the call errored). Never
+// touches notes — the caller decides whether a failed read is worth a
+// note (a reporter read that fails while the asker fallback succeeds
+// is one note, not a headline).
 //
 // An empty result is RETRIED, not believed at once: the Teamwork Graph
 // can answer a rate-limited call with zero rows and no error (see
 // twg.js), which reads exactly like "this person has no teams" — and
 // live, suggest-owner once answered "could not find a team" for a user
-// team-overload finds teams for, four times in a row, while the old code
-// logged nothing on that path so the run could not say whether the
-// reporter id, the asker id, or the graph call was at fault. So an empty
-// first page is treated as "could not read" and retried twice before the
-// function concludes the user has no visible teams. A user with
-// genuinely no teams costs two extra fast calls; a rate-limited user
-// gets their teams. A failed call (ok:false) is NOT retried here —
-// twg() already retries transient errors internally, and a hard error
-// is reported as an error, never silently re-read as empty.
+// team-overload finds teams for, five times in a row, while the old
+// code logged nothing on that path so the run could not say whether
+// the reporter id, the asker id, or the graph call was at fault. So an
+// empty first page is treated as "could not read" and retried twice
+// before the function concludes the user has no visible teams. A user
+// with genuinely no teams costs two extra fast calls; a rate-limited
+// user gets their teams. A failed call (ok:false) is NOT retried here
+// — twg() already retries transient errors internally, and a hard
+// error is reported as an error, never silently re-read as empty. The
+// backoff is on the same scale as twg()'s own transient retries
+// (~1.2s total): a rate-limited empty read needs a real pause, not a
+// 150ms tap. This retry is ONLY for team membership — you cannot retry
+// every zero (see the corroboration in suggestOwner, which verifies a
+// 0 against Jira instead of re-reading it).
 async function teamFor(accountId) {
   for (let attempt = 0; ; attempt++) {
     const res = await twgAll("userTeams", Q.userTeams, { userId: userAri(accountId) }, "atlassianUserInTeams");
-    if (!res.ok) return { team: null, count: -1, error: res.error };
-    const teams = res.nodes.map((t) => ({ id: t.id, name: t.displayName }));
-    if (teams.length > 0) return { team: teams[0], count: teams.length, error: null };
-    if (attempt >= 2) return { team: null, count: 0, error: null };
-    await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+    if (!res.ok) return { teams: [], team: null, count: -1, error: res.error };
+    const teams = res.nodes.map((t) => ({ id: t.id, name: t.displayName })).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    if (teams.length > 0) return { teams, team: teams[0], count: teams.length, error: null };
+    if (attempt >= 2) return { teams: [], team: null, count: 0, error: null };
+    await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
   }
 }
 
@@ -586,6 +605,52 @@ async function askerIdForSuggest(payload) {
     }
   } catch { /* fall through to null */ }
   return { accountId: null, fromContext: false };
+}
+
+// Resolve a roster of accountIds to the members who can actually own
+// work, in one Jira call: GET /rest/api/3/user/bulk?accountId=...
+// (up to 200 ids; the roster comes from twgAll, at most 4 pages of 25,
+// so one call always covers it). Keeps only accountType ===
+// "atlassian" and active === true — the same filter findPerson already
+// uses. Returns { eligible, error }: eligible is a Set of verified
+// ids, or null when the call itself failed (the caller then proceeds
+// unfiltered, with a note — a transient Jira failure must not kill the
+// whole suggestion). An id the bulk call does not return is NOT
+// verified and is excluded: an unverifiable member is never suggested.
+// Never detects bots by name — config-fy26-bot was suggested live on
+// MOBL-73, and a name check would miss the next bot with a human name.
+async function resolveMemberTypes(accountIds) {
+  if (accountIds.length === 0) return { eligible: new Set(), error: null };
+  const qs = accountIds.map((id) => `accountId=${encodeURIComponent(id)}`).join("&");
+  let res;
+  try {
+    res = await api.asUser().requestJira(route`/rest/api/3/user/bulk?${qs}`);
+  } catch (e) {
+    return { eligible: null, error: String(e?.message || e) };
+  }
+  if (!res.ok) return { eligible: null, error: `user bulk lookup failed (${res.status})` };
+  const users = await res.json();
+  const byId = new Map((Array.isArray(users) ? users : []).map((u) => [u.accountId, u]));
+  const eligible = new Set();
+  for (const id of accountIds) {
+    const u = byId.get(id);
+    if (u && u.accountType === "atlassian" && u.active) eligible.add(id);
+  }
+  return { eligible, error: null };
+}
+
+// Verify a 0 open-item count against Jira itself: `assignee = <id>
+// AND statusCategory != Done`, maxResults=1, as the asker. Returns
+// { contradicted, error }: contradicted is true when Jira returns an
+// item where the Teamwork Graph said 0. Only 0-count candidates are
+// checked — a non-zero count is not contradicted by Jira returning an
+// item. Never throws.
+async function corroborateZero(accountId) {
+  const jql = `assignee = "${accountId}" AND statusCategory != Done`;
+  const res = await api.asUser().requestJira(route`/rest/api/3/search/jql?jql=${jql}&maxResults=1&fields=key`);
+  if (!res.ok) return { contradicted: false, error: `Jira search failed (${res.status})` };
+  const json = await res.json();
+  return { contradicted: (json.issues || []).length > 0, error: null };
 }
 
 // Action 5: who should own this unowned issue?
@@ -651,60 +716,106 @@ export async function suggestOwner(payload) {
     return { ...base, headline: `${key} already has an owner (${ownerName}). No suggestion needed. ${visibility}`, team: null, suggestion: null, candidates: [], notes };
   }
 
-  // The reporter's team grounds the suggestion: the new owner should sit
-  // with the people who filed and work on this item. When the reporter
-  // has no visible team, fall back to the asker's teams (same path
-  // teamOverload uses) — the asker is usually on the same team.
+  // The team the suggestion comes from, in priority order:
+  //   1. the team the user named (payload.team), resolved against the
+  //      teams the reporter and the asker can both see;
+  //   2. a team shared by the reporter and the asker — the new owner
+  //      should sit with people both of them work with;
+  //   3. the reporter's first team (deterministic by team id);
+  //   4. the asker's first team, when the reporter has no visible team.
+  // The old code only ran the reporter lookup and fell back to the
+  // asker when it found nothing — and the asker fallback silently never
+  // ran when Rovo supplied no accountId, which is how the Dec 8 live
+  // failure answered "could not find a team" five times for a user
+  // team-overload finds teams for. Both lookups now run through
+  // teamFor (empty results retried), and the asker id comes from
+  // /myself when the payload carries none, so the fallback always has
+  // an id to run with. When reporter and asker are the same person
+  // there is no "shared" distinction — the reporter list is the list.
   //
-  // Diagnostic note (Dec 8): this block once answered "could not find a
-  // team" for a user team-overload finds teams for, and logged nothing on
-  // that path — so the run could not say whether the reporter id, the
-  // asker id, or the graph call was at fault. The suggest-team line below
-  // records booleans and counts only (no accountIds or names, per
-  // PRIVACY.md): reporterHasId / askerHasId / sameId say which ids the
-  // lookups ran with, reporterTeams / askerTeams say what each lookup
-  // found (-1 = the call errored), and the *Err fields carry the error.
+  // Diagnostic note (Dec 8): this block once answered "could not find
+  // a team" for a user team-overload finds teams for, and logged
+  // nothing on that path — so the run could not say whether the
+  // reporter id, the asker id, or the graph call was at fault. The
+  // suggest-team line below records booleans and counts only (no
+  // accountIds or names, per PRIVACY.md): reporterHasId / askerHasId /
+  // askerFromContext / sameId say which ids the lookups ran with
+  // (askerFromContext is false when the id came from /myself — the Dec
+  // 8 line contradicted itself on exactly this flag, reading
+  // askerHasId:false next to askerFromContext:true, because the asker
+  // lookup had not run at all and the default said true), reporterTeams
+  // / askerTeams / sharedTeams say what each lookup found (-1 = the
+  // call errored), and teamSource says which list the team came from.
   // The no-team return below also logs a suggest-owner outcome line, so
   // a failed suggestion is visible in forge logs like a successful one.
   const reporter = issue.reporter;
   const reporterId = reporter?.accountId || null;
-  let team = null;
-  let reporterCount = -1;
+  const { accountId: askerId, fromContext: askerFromContext } = await askerIdForSuggest(payload);
+  const samePerson = Boolean(reporterId) && reporterId === askerId;
+  let reporterTeams = [];
   let reporterErr = null;
   if (reporterId) {
     const r = await teamFor(reporterId);
-    team = r.team;
-    reporterCount = r.error ? -1 : r.count;
+    reporterTeams = r.teams;
     reporterErr = r.error;
   }
-  let askerId = null;
-  let askerCount = -1;
+  let askerTeams = [];
   let askerErr = null;
-  let askerFromContext = true;
-  if (!team) {
-    ({ accountId: askerId, fromContext: askerFromContext } = await askerIdForSuggest(payload));
-    if (askerId) {
-      const a = await teamFor(askerId);
-      team = a.team;
-      askerCount = a.error ? -1 : a.count;
-      askerErr = a.error;
-      if (team && reporterErr) notes.push(`reporter's teams could not be read (${reporterErr}); used your teams instead`);
+  if (askerId && !samePerson) {
+    const a = await teamFor(askerId);
+    askerTeams = a.teams;
+    askerErr = a.error;
+  } else if (askerId) {
+    askerTeams = reporterTeams;
+    askerErr = reporterErr;
+  }
+  const sharedTeams = reporterTeams.filter((t) => askerTeams.some((a) => a.id === t.id));
+  const askedTeam = String(payload?.team || "").trim();
+  let team = null;
+  let teamSource = null; // "named" | "shared" | "reporter" | "asker"
+  let teamsConsidered = 0;
+  if (askedTeam) {
+    const union = [...reporterTeams, ...askerTeams.filter((t) => !reporterTeams.some((r) => r.id === t.id))];
+    const match = union.filter((t) => t.name.toLowerCase().includes(askedTeam.toLowerCase()));
+    if (match.length > 0) {
+      team = match[0];
+      teamSource = "named";
+      teamsConsidered = match.length;
     }
+  } else if (sharedTeams.length > 0 && !samePerson) {
+    team = sharedTeams[0];
+    teamSource = "shared";
+    teamsConsidered = sharedTeams.length;
+  } else if (reporterTeams.length > 0) {
+    team = reporterTeams[0];
+    teamSource = "reporter";
+    teamsConsidered = reporterTeams.length;
+  } else if (askerTeams.length > 0) {
+    team = askerTeams[0];
+    teamSource = "asker";
+    teamsConsidered = askerTeams.length;
+    if (reporterErr) notes.push(`reporter's teams could not be read (${reporterErr}); used your teams instead`);
   }
   log("suggest-team", {
     key,
     reporterHasId: Boolean(reporterId),
     askerHasId: Boolean(askerId),
     askerFromContext,
-    sameId: Boolean(reporterId) && reporterId === askerId,
-    reporterTeams: reporterCount,
+    sameId: reporterId && askerId ? reporterId === askerId : null,
+    reporterTeams: reporterErr ? -1 : reporterTeams.length,
     reporterErr,
-    askerTeams: askerCount,
+    askerTeams: askerErr ? -1 : askerTeams.length,
     askerErr,
+    sharedTeams: sharedTeams.length,
+    teamSource,
   });
+  if (askedTeam && !team) {
+    log("suggest-owner", { ms: Date.now() - t0, key, team: null, suggested: false, candidates: 0, failedReads: 0, notes: notes.length });
+    return { error: `No team matching "${askedTeam}" found among the reporter's and your teams.` };
+  }
   if (!team) {
     log("suggest-owner", { ms: Date.now() - t0, key, team: null, suggested: false, candidates: 0, failedReads: 0, notes: notes.length });
-    return { ...base, headline: `Could not find a team for ${reporter?.displayName || key} to suggest an owner from. ${visibility}`, team: null, suggestion: null, candidates: [], notes };
+    return { ...base, headline: `No team found for ${reporter?.displayName || key} to suggest an owner from; this may be a temporary read problem. ${visibility}`, team: null, suggestion: null, candidates: [], notes };
   }
 
   const membersRes = await twgAll("teamMembers", Q.teamMembers, { teamAri: team.id }, "atlassianTeamMembers");
@@ -713,6 +824,44 @@ export async function suggestOwner(payload) {
     return { ...base, headline: `Members of ${team.name} could not be read. ${visibility}`, team: team.name, suggestion: null, candidates: [], notes };
   }
   if (!membersRes.complete) notes.push("member list may be incomplete");
+  // An empty member list with no error is "could not read", never a
+  // suggestion from nobody — the same fail-open as team-overload
+  // (round 6): with no members the rows would be empty and the
+  // headline would claim no owner can be suggested on evidence of
+  // nobody at all.
+  if (membersRes.nodes.length === 0) {
+    log("suggest-owner", { ms: Date.now() - t0, key, team: team.name, suggested: false, candidates: 0, failedReads: 0, notes: notes.length });
+    return { ...base, headline: `Members of ${team.name} could not be read. ${visibility}`, team: team.name, suggestion: null, candidates: [], notes };
+  }
+
+  // Bots and inactive accounts are never suggested: a bot with 0 open
+  // items would otherwise rank first (config-fy26-bot was suggested
+  // live on MOBL-73), and a deactivated person with 0 items the same.
+  // The Teamwork Graph person node carries no account type — the
+  // curated teamMembers query only selects accountId and name, and no
+  // published schema shows an account-type field on AtlassianUser — so
+  // resolve the roster once through Jira itself (GET
+  // /rest/api/3/user/bulk, up to 200 ids, one call) and keep only
+  // accountType === "atlassian" and active === true, the same filter
+  // findPerson already uses. This runs BEFORE the workload reads, so
+  // ineligible members cost no graph calls at all. An id the bulk call
+  // does not return is NOT verified and is excluded: an unverifiable
+  // member is never suggested. If the bulk call itself fails, the
+  // roster is kept unfiltered with a note — a transient Jira failure
+  // must not kill the whole suggestion.
+  const { eligible, error: bulkError } = await resolveMemberTypes(membersRes.nodes.map((m) => m.accountId));
+  let members = membersRes.nodes;
+  if (eligible) {
+    const skipped = members.filter((m) => !eligible.has(m.accountId));
+    members = members.filter((m) => eligible.has(m.accountId));
+    if (skipped.length > 0) notes.push(`${skipped.length} member${skipped.length > 1 ? "s" : ""} skipped (bot, inactive, or unverifiable accounts cannot be suggested as owners)`);
+  } else {
+    notes.push(`member types could not be verified (${bulkError}); bots or inactive members may be listed`);
+  }
+  if (members.length === 0) {
+    log("suggest-owner", { ms: Date.now() - t0, key, team: team.name, suggested: false, candidates: 0, failedReads: 0, notes: notes.length });
+    return { ...base, headline: `No active members on ${team.name} to suggest an owner from. ${visibility}`, team: team.name, suggestion: null, candidates: [], notes };
+  }
 
   // One count per member, from the same assignedWorkOpen() the overload
   // path uses (promise-memoized, statusCategory-based, early-exit above
@@ -722,7 +871,7 @@ export async function suggestOwner(payload) {
   // "at least N".
   const rows = [];
   let failedReads = 0;
-  for (const m of membersRes.nodes) {
+  for (const m of members) {
     const { count, lowerBound, error } = await assignedTo(m.accountId, notes, 4);
     const name = m.name || (await personName(m.accountId));
     // A person has no link in the Teamwork Graph node (unlike a work
@@ -730,7 +879,7 @@ export async function suggestOwner(payload) {
     // never an invented profile URL.
     if (error) {
       failedReads += 1;
-      rows.push({ name, accountId: m.accountId, openCount: null, lowerBound: false, unreadable: true, overLimit: false, link: name, line: `${name} — workload could not be read` });
+      rows.push({ name, accountId: m.accountId, openCount: null, lowerBound: false, unreadable: true, unverified: false, overLimit: false, link: name, line: `${name} — workload could not be read` });
       continue;
     }
     rows.push({
@@ -739,6 +888,7 @@ export async function suggestOwner(payload) {
       openCount: count,
       lowerBound,
       unreadable: false,
+      unverified: false,
       overLimit: count > OVERLOAD_LIMIT,
       link: name,
       line: `${name} — ${lowerBound ? `at least ${count}` : count} open items${count > OVERLOAD_LIMIT ? " (over the 10-item limit)" : ""}`,
@@ -746,35 +896,84 @@ export async function suggestOwner(payload) {
   }
   // Readable members first, lightest load first; ties break by name,
   // then accountId, so the same data always suggests the same person.
-  // Unreadable members sort last (null counts as -1), never as zero-load.
-  rows.sort((a, b) => (a.openCount ?? -1) - (b.openCount ?? -1) || String(a.name).localeCompare(String(b.name)) || String(a.accountId).localeCompare(String(b.accountId)));
-  const readable = rows.filter((r) => !r.unreadable);
+  // Unreadable or unverified members sort last (null counts as
+  // Infinity), never as zero-load — a member whose workload could not
+  // be read must never outrank a member with 0 real open items.
+  rows.sort((a, b) => (a.openCount ?? Infinity) - (b.openCount ?? Infinity) || String(a.name).localeCompare(String(b.name)) || String(a.accountId).localeCompare(String(b.accountId)));
+
+  // A 0 from the Teamwork Graph can be a read that came back empty
+  // with no error (the trap twg.js documents), not a genuinely empty
+  // workload — and five candidates at 0 is exactly the shape that trap
+  // produces. Before shipping the headline, verify each 0-count
+  // candidate that would be suggested against Jira itself
+  // (assignee = <id> AND statusCategory != Done, maxResults=1, as the
+  // asker): if Jira returns an item where the graph said 0, the
+  // candidate is dropped and the next one is tried. A non-zero count
+  // needs no check — Jira returning an item does not contradict it. A
+  // failed check keeps the candidate and flags the response incomplete
+  // instead of guessing.
+  let incomplete = failedReads > 0 || Boolean(selfRow.incomplete);
+  for (const row of rows.filter((r) => !r.unreadable && !r.overLimit)) {
+    if (row.openCount !== 0) break;
+    const check = await corroborateZero(row.accountId);
+    if (check.error) {
+      notes.push(`${row.name}'s workload could not be corroborated against Jira (${check.error}); the suggestion may be incomplete`);
+      incomplete = true;
+      break;
+    }
+    if (!check.contradicted) break;
+    row.unverified = true;
+    row.openCount = null;
+    row.line = `${row.name} — workload could not be verified`;
+    notes.push(`${row.name} was skipped: Jira shows open work the Teamwork Graph missed`);
+  }
+
+  const readable = rows.filter((r) => !r.unreadable && !r.unverified);
   const underLimit = readable.filter((r) => !r.overLimit);
   const candidates = rows.slice(0, 5);
 
-  const incompleteClause = failedReads > 0 ? " (some signals could not be read)" : "";
+  const incompleteClause = incomplete ? " (some signals could not be read)" : "";
   const lowest = readable.length > 0 ? readable[0] : null;
   const suggestion = underLimit.length > 0 ? underLimit[0] : null;
+  // Ties: several members can share the lowest count — the pick is
+  // deterministic (alphabetical, see the sort above), but the
+  // suggestion line must say so instead of presenting an arbitrary
+  // first pick as uniquely lowest.
+  const tiedAtLowest = suggestion ? underLimit.filter((r) => r.openCount === suggestion.openCount).length - 1 : 0;
   const suggestionOut = suggestion ? {
     name: suggestion.name,
     accountId: suggestion.accountId,
     openCount: suggestion.openCount,
     lowerBound: suggestion.lowerBound,
+    tiedAtLowest,
     link: suggestion.name,
-    line: `${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items — lowest current load`,
+    line: `${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items — lowest current load${tiedAtLowest > 0 ? ` (tied at ${suggestion.openCount} with ${tiedAtLowest} other${tiedAtLowest > 1 ? "s" : ""})` : ""}`,
   } : null;
 
   // No suggestion when nobody is under the limit — but the lowest count
   // is still listed (in `candidates`, marked overLimit) so the agent can
-  // show the context instead of inventing another person.
+  // show the context instead of inventing another person. When the only
+  // under-limit candidates were dropped because Jira contradicted their
+  // 0, the honest headline is the verification failure, not "nobody
+  // under the limit" — those members might be under the limit, the
+  // graph just could not prove it.
+  const sourceLabel = {
+    named: "the team you named",
+    shared: "shared by the reporter and you",
+    reporter: teamsConsidered > 1 ? `the reporter's team, 1 of ${teamsConsidered} teams` : "the reporter's team",
+    asker: "your team; the reporter has no visible team",
+  }[teamSource];
+  const unverifiedCount = rows.filter((r) => r.unverified).length;
   const headline = suggestion
-    ? `Suggested owner for ${key}: ${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items, lowest current load on ${team.name} (${readable.length} members checked). ${visibility}${incompleteClause}`
-    : lowest
-      ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open items (over the limit), so no suggestion. ${visibility}${incompleteClause}`
-      : `Every member's workload on ${team.name} could not be read, so no owner can be suggested. ${visibility}${incompleteClause}`;
+    ? `Suggested owner for ${key}: ${suggestion.name} — ${suggestion.lowerBound ? `at least ${suggestion.openCount}` : suggestion.openCount} open items, lowest current load on ${team.name} (${sourceLabel}; ${readable.length} members checked). ${visibility}${incompleteClause}`
+    : unverifiedCount > 0 && underLimit.length === 0
+      ? `The lowest-load members on ${team.name} could not be verified against Jira, so no owner can be suggested. ${visibility}${incompleteClause}`
+      : lowest
+        ? `Nobody on ${team.name} is under the 10 open-item limit. Lowest current load is ${lowest.name} with ${lowest.lowerBound ? `at least ${lowest.openCount}` : lowest.openCount} open items (over the limit), so no suggestion. ${visibility}${incompleteClause}`
+        : `Every member's workload on ${team.name} could not be read, so no owner can be suggested. ${visibility}${incompleteClause}`;
 
   // No per-member names or account IDs in logs (PRIVACY.md: no personal
   // data retention) — counts and flags only, as in team-overload.
   log("suggest-owner", { ms: Date.now() - t0, key, team: team.name, suggested: Boolean(suggestion), candidates: candidates.length, failedReads, notes: notes.length });
-  return { ...base, headline, team: team.name, suggestion: suggestionOut, candidates, incomplete: failedReads > 0 || Boolean(selfRow.incomplete), notes };
+  return { ...base, headline, team: team.name, teamSource, teamsConsidered, suggestion: suggestionOut, candidates, incomplete, notes };
 }

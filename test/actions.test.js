@@ -32,6 +32,22 @@ let twgFailUsers = new Set();
 // this set returns empty edges, later calls return teams — the shape of a
 // rate-limited first read that the teamFor retry must ride out.
 let twgEmptyTeamsOnce = new Set();
+// Team lists: twgTeams is the default list every user gets; twgTeamsByUser
+// overrides it per accountId, so tests can give the reporter and the asker
+// different teams (shared-team preference, deterministic pick).
+let twgTeams = [{ id: 'ari:cloud:identity::team/1', name: 'Team Pulse' }];
+let twgTeamsByUser = new Map();
+let twgNoMembers = false;
+// /user/bulk fixture: per-accountId override { accountType, active }, or
+// 'missing' (the id is omitted from the bulk response — unverifiable), or
+// a global failure. Default: every requested id is a real active
+// Atlassian user.
+let twgBulkOverrides = {};
+let twgBulkFails = false;
+// Zero-count corroboration fixture: accountIds whose Jira check returns an
+// open item (the graph's 0 was wrong), and a global failure flag.
+let twgCorroborationContradicts = new Set();
+let twgCorroborationFails = false;
 
 // A clean, shippable search row: In Progress, owned, test plan, fresh.
 const searchIssue = (key, { assignee = { accountId: 'a-1', displayName: 'Ana', active: true } } = {}) => ({
@@ -97,6 +113,19 @@ const fakeRequestJira = async (url) => {
     // supplies no accountId in the payload context.
     return { ok: true, json: async () => ({ accountId: 'asker-1', displayName: 'Asker' }) };
   }
+  if (u.includes('/user/bulk')) {
+    // GET /rest/api/3/user/bulk?accountId=... — the bot/inactive filter.
+    if (twgBulkFails) return { ok: false, status: 500, json: async () => ({}) };
+    const ids = new URL(u, 'https://x').searchParams.getAll('accountId');
+    const users = [];
+    for (const id of ids) {
+      const over = twgBulkOverrides[id];
+      if (over === 'missing') continue;
+      const name = twgMembers.find((m) => m.accountId === id)?.name || id;
+      users.push({ accountId: id, displayName: name, accountType: over?.accountType || 'atlassian', active: over?.active ?? true });
+    }
+    return { ok: true, json: async () => users };
+  }
   if (u.includes('/issue/MOBL-1')) {
     return { ok: true, json: async () => blockingSelfIssue() };
   }
@@ -143,6 +172,16 @@ const fakeRequestJira = async (url) => {
   if (u.includes('/remotelink')) return { ok: true, json: async () => [] };
   if (u.includes('parent = ')) return { ok: true, json: async () => ({ issues: [] }) };
   if (u.includes('search/jql')) {
+    // Zero-count corroboration: `assignee = "<id>" AND statusCategory !=
+    // Done`, maxResults=1. The fake answers [] (verified 0) unless the
+    // accountId is in the contradicts set (Jira has an open item the
+    // graph missed) or the global failure flag is set.
+    const corroborated = u.match(/assignee = "([^"]+)"/);
+    if (corroborated) {
+      if (twgCorroborationFails) return { ok: false, status: 500, json: async () => ({}) };
+      if (twgCorroborationContradicts.has(corroborated[1])) return { ok: true, json: async () => ({ issues: [searchIssue('W-0')] }) };
+      return { ok: true, json: async () => ({ issues: [] }) };
+    }
     if (u.includes('assignee is EMPTY')) {
       return { ok: true, json: async () => ({ issues: [searchIssue('UN-1', { assignee: null })] }) };
     }
@@ -206,7 +245,7 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
       json: async () => ({
         data: {
           atlassianUserInTeams: {
-            edges: [{ node: { id: 'ari:cloud:identity::team/1', displayName: 'Team Pulse' } }],
+            edges: (twgTeamsByUser.get(acct) || twgTeams).map((t) => ({ node: { id: t.id, displayName: t.name } })),
             pageInfo: { hasNextPage: false, endCursor: null },
           },
         },
@@ -219,7 +258,7 @@ const fakeRequestTeamworkGraph = async (text, variables) => {
       json: async () => ({
         data: {
           atlassianTeamMembers: {
-            edges: twgMembers.map((m) => ({ node: { accountId: m.accountId, name: m.name } })),
+            edges: twgNoMembers ? [] : twgMembers.map((m) => ({ node: { accountId: m.accountId, name: m.name } })),
             pageInfo: { hasNextPage: false, endCursor: null },
           },
         },
@@ -352,6 +391,44 @@ describe('teamOverload failed reads (round 4, item 2b)', () => {  it('a failed r
     assert.match(r.headline, /Ana \(12\), Bo \(12\) are overloaded/);
     assert.equal(r.members[0].openCount, 12);
   });
+
+  it('an empty userTeams result is retried through teamFor', async () => {
+    // Round 6: team-overload shared the latent empty-read handling —
+    // it called twgAll directly. A rate-limited first read must be
+    // retried, not believed as "no teams".
+    twgEmptyTeamsOnce = new Set(['asker-1']);
+    try {
+      const r = await teamOverload({ context: { accountId: 'asker-1' } });
+      assert.match(r.headline, /Ana \(12\), Bo \(12\) are overloaded/);
+    } finally {
+      twgEmptyTeamsOnce = new Set();
+    }
+  });
+
+  it('an empty member list is an error, never "nobody is overloaded (0 members checked)"', async () => {
+    // Round 6 fail-open: rows would be empty and the headline would
+    // claim nobody is above the limit on evidence of nobody at all.
+    twgNoMembers = true;
+    try {
+      const r = await teamOverload({ context: { accountId: 'asker-1' } });
+      assert.match(r.error, /members of Team Pulse could not be read \(the team came back empty\)/);
+    } finally {
+      twgNoMembers = false;
+    }
+  });
+
+  it('a named team filter resolves against the full sorted list', async () => {
+    twgTeams = [
+      { id: 'ari:cloud:identity::team/1', name: 'Team Pulse' },
+      { id: 'ari:cloud:identity::team/2', name: 'Mobile Backend' },
+    ];
+    try {
+      const r = await teamOverload({ team: 'mobile', context: { accountId: 'asker-1' } });
+      assert.match(r.headline, /^Mobile Backend:/);
+    } finally {
+      twgTeams = [{ id: 'ari:cloud:identity::team/1', name: 'Team Pulse' }];
+    }
+  });
 });
 
 describe('incomplete rows (Dec 8)', () => {
@@ -446,8 +523,9 @@ describe('suggestOwner (Dec 8)', () => {
       assert.equal(r.suggestion.openCount, 3);
       assert.equal(r.suggestion.line, 'Bo — 3 open items — lowest current load');
       assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.teamSource, 'shared');
       assert.equal(r.incomplete, false);
-      assert.match(r.headline, /^Suggested owner for MOBL-70: Bo — 3 open items, lowest current load on Team Pulse \(4 members checked\)\. Counts include only work items you can see\.$/);
+      assert.match(r.headline, /^Suggested owner for MOBL-70: Bo — 3 open items, lowest current load on Team Pulse \(shared by the reporter and you; 4 members checked\)\. Counts include only work items you can see\.$/);
       assert.doesNotMatch(r.headline, /best owner/i);
       // Candidates are auditable: lightest first, over-limit flagged.
       assert.deepEqual(r.candidates.map((c) => [c.name, c.openCount, c.overLimit]), [
@@ -464,7 +542,7 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
-  it('ties break deterministically by name', async () => {
+  it('ties break deterministically by name, and the line says so', async () => {
     twgMembers = [
       { accountId: 'm-2', name: 'Bo' },
       { accountId: 'm-1', name: 'Ana' },
@@ -473,6 +551,10 @@ describe('suggestOwner (Dec 8)', () => {
     try {
       const r = await ask('MOBL-70');
       assert.equal(r.suggestion.name, 'Ana');
+      // The pick is alphabetical, but the line must disclose the tie
+      // instead of presenting an arbitrary first pick as uniquely lowest.
+      assert.equal(r.suggestion.line, 'Ana — 5 open items — lowest current load (tied at 5 with 1 other)');
+      assert.equal(r.suggestion.tiedAtLowest, 1);
     } finally {
       resetMembers();
     }
@@ -519,24 +601,26 @@ describe('suggestOwner (Dec 8)', () => {
     }
   });
 
-  it('no team anywhere: no suggestion', async () => {
+  it('no team anywhere: no suggestion, and the headline says it may be a temporary read problem', async () => {
     twgNoTeams = true;
     try {
       const r = await ask('MOBL-70');
       assert.equal(r.suggestion, null);
-      assert.match(r.headline, /Could not find a team for Rae to suggest an owner from\./);
+      assert.match(r.headline, /No team found for Rae to suggest an owner from; this may be a temporary read problem\./);
     } finally {
       twgNoTeams = false;
     }
   });
 
-  it("falls back to the asker's team when the reporter has none", async () => {
+  it("falls back to the asker's team when the reporter has none, and says so in the headline", async () => {
     fourMembers();
     twgNoTeamsFor = new Set(['rep-1']);
     try {
       const r = await ask('MOBL-70');
       assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.teamSource, 'asker');
       assert.equal(r.suggestion.name, 'Bo');
+      assert.match(r.headline, /on Team Pulse \(your team; the reporter has no visible team; 4 members checked\)/);
     } finally {
       twgNoTeamsFor = new Set();
       resetMembers();
@@ -547,11 +631,13 @@ describe('suggestOwner (Dec 8)', () => {
     // Dec 8 live shape the old fallback test missed: the reporter and the
     // asker are the SAME accountId (Andre reported MOBL-70 and asked about
     // it), so the reporter-first lookup itself must return their team —
-    // the fallback to a different id never comes into play.
+    // the fallback to a different id never comes into play. There is no
+    // "shared" distinction when reporter and asker are one person.
     fourMembers();
     try {
       const r = await suggestOwner({ issueKey: 'MOBL-70', context: { accountId: 'rep-1' } });
       assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.teamSource, 'reporter');
       assert.equal(r.suggestion.name, 'Bo');
     } finally {
       resetMembers();
@@ -617,9 +703,12 @@ describe('suggestOwner (Dec 8)', () => {
     assert.ok(diag, 'expected a suggest-team log line');
     assert.equal(diag.reporterHasId, true);
     assert.equal(diag.askerHasId, true);
+    assert.equal(diag.askerFromContext, true);
     assert.equal(diag.sameId, false);
     assert.equal(diag.reporterTeams, 0);
     assert.equal(diag.askerTeams, 0);
+    assert.equal(diag.sharedTeams, 0);
+    assert.equal(diag.teamSource, null);
   });
 
   it('counts come from the same assignedWorkOpen() the overload path uses', async () => {
@@ -635,6 +724,259 @@ describe('suggestOwner (Dec 8)', () => {
         if (!c.unreadable) assert.equal(c.openCount, byName.get(c.name), c.name);
       }
     } finally {
+      resetMembers();
+    }
+  });
+
+  it('the suggest-team line is truthful when the asker id comes from /myself', async () => {
+    // Round 6: the Dec 8 live line read askerHasId:false next to
+    // askerFromContext:true — a contradiction, because the asker lookup
+    // had not run at all and the default said true. Standalone chat
+    // carries no accountId, so the asker is resolved from /myself
+    // (fromContext false) and the line must say so.
+    fourMembers();
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...args) => { lines.push(args.join(' ')); };
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', context: {} });
+      assert.equal(r.team, 'Team Pulse');
+      assert.equal(r.teamSource, 'shared');
+      assert.equal(r.suggestion.name, 'Bo');
+    } finally {
+      console.log = origLog;
+      resetMembers();
+    }
+    const logged = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const diag = logged.find((o) => o.shipguard === 'suggest-team');
+    assert.ok(diag, 'expected a suggest-team log line');
+    assert.equal(diag.reporterHasId, true);
+    assert.equal(diag.askerHasId, true);
+    assert.equal(diag.askerFromContext, false);
+    assert.equal(diag.sameId, false);
+    assert.equal(diag.reporterTeams, 1);
+    assert.equal(diag.askerTeams, 1);
+    assert.equal(diag.sharedTeams, 1);
+    assert.equal(diag.teamSource, 'shared');
+  });
+
+  it('a bot member is never suggested, even at 0 open items', async () => {
+    // Round 6: config-fy26-bot was suggested live on MOBL-73. Bots are
+    // filtered by accountType from /user/bulk, never by name.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-5', name: 'config-fy26-bot' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 3, 'm-5': 0 };
+    twgBulkOverrides = { 'm-5': { accountType: 'app', active: true } };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.candidates.find((c) => c.name === 'config-fy26-bot'), undefined);
+      assert.match(r.notes.join(' '), /1 member skipped \(bot, inactive, or unverifiable accounts cannot be suggested as owners\)/);
+    } finally {
+      twgBulkOverrides = {};
+      resetMembers();
+    }
+  });
+
+  it('a bot at 0 with everyone else over the limit yields no suggestion, not the bot', async () => {
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-5', name: 'config-fy26-bot' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 12, 'm-5': 0 };
+    twgBulkOverrides = { 'm-5': { accountType: 'app', active: true } };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.equal(r.candidates.find((c) => c.name === 'config-fy26-bot'), undefined);
+      assert.match(r.headline, /Nobody on Team Pulse is under the 10 open-item limit/);
+    } finally {
+      twgBulkOverrides = {};
+      resetMembers();
+    }
+  });
+
+  it('an inactive member is never suggested, even at 0 open items', async () => {
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-6', name: 'Deactivated Dan' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 3, 'm-6': 0 };
+    twgBulkOverrides = { 'm-6': { accountType: 'atlassian', active: false } };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.candidates.find((c) => c.name === 'Deactivated Dan'), undefined);
+    } finally {
+      twgBulkOverrides = {};
+      resetMembers();
+    }
+  });
+
+  it('a bulk lookup failure keeps the roster, with a note', async () => {
+    // A transient Jira failure must not kill the whole suggestion — the
+    // roster is kept unfiltered, and the note says the types could not
+    // be verified.
+    fourMembers();
+    twgBulkFails = true;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.match(r.notes.join(' '), /member types could not be verified/);
+    } finally {
+      twgBulkFails = false;
+      resetMembers();
+    }
+  });
+
+  it('an id the bulk call omits is excluded, never suggested', async () => {
+    fourMembers();
+    twgBulkOverrides = { 'm-2': 'missing' };
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Cy');
+      assert.equal(r.candidates.find((c) => c.name === 'Bo'), undefined);
+    } finally {
+      twgBulkOverrides = {};
+      resetMembers();
+    }
+  });
+
+  it('a contradicted 0 is dropped and the next candidate is suggested', async () => {
+    // Round 6: a 0 from the graph can be an empty read, not an empty
+    // workload. Jira returning an item where the graph said 0 drops
+    // the candidate; the next under-limit member is suggested instead.
+    twgMembers = [
+      { accountId: 'm-1', name: 'Ana' },
+      { accountId: 'm-2', name: 'Bo' },
+      { accountId: 'm-3', name: 'Cy' },
+      { accountId: 'm-4', name: 'Di' },
+    ];
+    twgCounts = { 'm-1': 12, 'm-2': 0, 'm-3': 8, 'm-4': 15 };
+    twgCorroborationContradicts = new Set(['m-2']);
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Cy');
+      const bo = r.candidates.find((c) => c.name === 'Bo');
+      assert.equal(bo.openCount, null);
+      assert.equal(bo.unverified, true);
+      assert.equal(bo.line, 'Bo — workload could not be verified');
+      assert.match(r.notes.join(' '), /Bo was skipped: Jira shows open work the Teamwork Graph missed/);
+    } finally {
+      twgCorroborationContradicts = new Set();
+      resetMembers();
+    }
+  });
+
+  it('all 0-count candidates contradicted: no suggestion, honest headline', async () => {
+    twgCounts = { 'm-1': 0, 'm-2': 0 };
+    twgCorroborationContradicts = new Set(['m-1', 'm-2']);
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /The lowest-load members on Team Pulse could not be verified against Jira, so no owner can be suggested\./);
+    } finally {
+      twgCorroborationContradicts = new Set();
+      resetMembers();
+    }
+  });
+
+  it('a failed corroboration keeps the candidate and flags incomplete', async () => {
+    twgCounts = { 'm-1': 12, 'm-2': 0 };
+    twgCorroborationFails = true;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.equal(r.incomplete, true);
+      assert.match(r.notes.join(' '), /Bo's workload could not be corroborated against Jira/);
+      assert.match(r.headline, /\(some signals could not be read\)/);
+    } finally {
+      twgCorroborationFails = false;
+      resetMembers();
+    }
+  });
+
+  it('an empty member list is "could not be read", never a suggestion from nobody', async () => {
+    twgNoMembers = true;
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.suggestion, null);
+      assert.match(r.headline, /Members of Team Pulse could not be read\./);
+    } finally {
+      twgNoMembers = false;
+    }
+  });
+
+  it('a named team is used when the user asks for it', async () => {
+    twgTeams = [
+      { id: 'ari:cloud:identity::team/1', name: 'Team Pulse' },
+      { id: 'ari:cloud:identity::team/2', name: 'Mobile Backend' },
+    ];
+    fourMembers();
+    try {
+      const r = await suggestOwner({ issueKey: 'MOBL-70', team: 'mobile', context: { accountId: 'asker-1' } });
+      assert.equal(r.team, 'Mobile Backend');
+      assert.equal(r.teamSource, 'named');
+      assert.equal(r.suggestion.name, 'Bo');
+      assert.match(r.headline, /on Mobile Backend \(the team you named; 4 members checked\)/);
+    } finally {
+      twgTeams = [{ id: 'ari:cloud:identity::team/1', name: 'Team Pulse' }];
+      resetMembers();
+    }
+  });
+
+  it('a named team that matches nothing is an error', async () => {
+    const r = await suggestOwner({ issueKey: 'MOBL-70', team: 'zzz', context: { accountId: 'asker-1' } });
+    assert.match(r.error, /No team matching "zzz" found among the reporter's and your teams\./);
+  });
+
+  it('the reporter-first team is deterministic by id, and a shared team wins', async () => {
+    // The reporter is in two teams, returned in reverse id order — the
+    // pick must still be the lowest id, not whichever came first.
+    // The asker is only in Team A, so Team A is shared and wins over
+    // the reporter's first team by the shared rule.
+    twgTeamsByUser = new Map([
+      ['rep-1', [
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+      ]],
+      ['asker-1', [{ id: 'ari:cloud:identity::team/a', name: 'Team A' }]],
+    ]);
+    fourMembers();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.team, 'Team A');
+      assert.equal(r.teamSource, 'shared');
+      assert.equal(r.teamsConsidered, 1);
+      assert.match(r.headline, /on Team A \(shared by the reporter and you; 4 members checked\)/);
+    } finally {
+      twgTeamsByUser = new Map();
+      resetMembers();
+    }
+  });
+
+  it('with no shared team the reporter-first team wins, and the headline says how many were possible', async () => {
+    twgTeamsByUser = new Map([
+      ['rep-1', [
+        { id: 'ari:cloud:identity::team/b', name: 'Team B' },
+        { id: 'ari:cloud:identity::team/a', name: 'Team A' },
+      ]],
+      ['asker-1', [{ id: 'ari:cloud:identity::team/c', name: 'Team C' }]],
+    ]);
+    fourMembers();
+    try {
+      const r = await ask('MOBL-70');
+      assert.equal(r.team, 'Team A');
+      assert.equal(r.teamSource, 'reporter');
+      assert.equal(r.teamsConsidered, 2);
+      assert.match(r.headline, /on Team A \(the reporter's team, 1 of 2 teams; 4 members checked\)/);
+    } finally {
+      twgTeamsByUser = new Map();
       resetMembers();
     }
   });
